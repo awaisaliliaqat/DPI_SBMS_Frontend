@@ -21,6 +21,17 @@ import {
   CircularProgress,
   Avatar,
   Backdrop,
+  Radio,
+  RadioGroup,
+  FormControlLabel,
+  FormControl,
+  FormLabel,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
 } from '@mui/material';
 import CommentsDialog from '../components/CommentsDialog';
 import {
@@ -34,6 +45,8 @@ import {
   Add as AddIcon,
   Comment as CommentIcon,
   Send as SendToCEOIcon,
+  SupervisorAccount as SendToDirectorsIcon,
+  GroupAdd as SendToAdditionalDirectorsIcon,
   History as HistoryIcon,
   Visibility as VisibilityIcon,
   Print as PrintIcon,
@@ -56,18 +69,62 @@ import InvoiceViewer from '../components/InvoiceViewer';
 import RejectInvoiceModal from '../components/RejectInvoiceModal';
 import PaymentSummaryModal from '../components/PaymentSummaryModal';
 import RequestDetailsWithInvoiceModal from '../components/RequestDetailsWithInvoiceModal';
+import ManualSurveyHighlight from '../components/ManualSurveyHighlight';
+import AttachmentFilesDisplay from '../components/AttachmentFilesDisplay';
 import ShopboardRequestFilters from '../components/ShopboardRequestFilters';
 import OldPurchasesModal from '../components/OldPurchasesModal';
 import { BASE_URL, BASENAME } from "../constants/Constants";
 import { 
   SHOPBOARD_REQUEST_STATUS, 
   getStatusDisplayName, 
-  getStatusColor as getStatusColorHelper 
+  getStatusColor as getStatusColorHelper,
+  isEmailApprovalPendingStatus,
+  isEmailRoleRejectedStatus,
 } from "../constants/ShopboardRequestStatus";
 import { useApi } from '../hooks/useApi';
 import jsPDF from 'jspdf';
 
 const INITIAL_PAGE_SIZE = 10;
+
+const isInvoiceReleaseStatus = (status) =>
+  status === 'invoice_sent' ||
+  status === SHOPBOARD_REQUEST_STATUS.INVOICE_SENT ||
+  status === 'invoice_approved' ||
+  status === SHOPBOARD_REQUEST_STATUS.INVOICE_APPROVED;
+
+const isBulkReleasePaymentStatus = (status) =>
+  isInvoiceReleaseStatus(status) || status === SHOPBOARD_REQUEST_STATUS.FINANCE_REJECTED;
+
+const isEnableQuantityFlag = (value) => value === true || value === 1 || value === '1' || value === 'true';
+
+// Backend columns (`width`, `height`, `price`, `price_per_square_foot` in
+// shopboard_request_items and its logs table) are DECIMAL(10, 2), so the
+// hard ceiling for any single value is 99,999,999.99. Anything larger
+// makes MSSQL throw error 8115 (arithmetic overflow) on insert/update.
+const DECIMAL_10_2_MAX = 99999999.99;
+
+const formatNumber = (value) => {
+  if (!Number.isFinite(value)) return String(value);
+  return value.toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+};
+
+const getQtyMultiplier = (item, requestType) => {
+  if (!isEnableQuantityFlag(requestType?.enable_quantity)) return 1;
+  const q = parseInt(item?.quantity, 10);
+  return Number.isFinite(q) && q > 0 ? q : 1;
+};
+
+const calcFixedOrManualTotal = (item, requestType) => {
+  const widthFt = parseFloat(item?.width) || 0;
+  const heightFt = parseFloat(item?.height) || 0;
+  const areaSqft = widthFt * heightFt;
+  const pricePerSqft = parseFloat(item?.price_per_sqft) || 0;
+  const total = areaSqft * pricePerSqft * getQtyMultiplier(item, requestType);
+  return isNaN(total) ? '' : Number(total.toFixed(2));
+};
 
 // Normalize file item from API: either { url, fileName, mimeType } (new) or legacy string (path/data URL)
 function getFileUrlAndName(item, index, fallbackLabel) {
@@ -96,6 +153,25 @@ async function openFileInNewTab(url) {
   } else {
     window.open(url, '_blank');
   }
+}
+
+/** Matches Created By column: username, then card name if username empty */
+function getShopboardCreatedByDisplay(row) {
+  const c = row?.creator;
+  if (!c) return 'N/A';
+  const u = c.username != null && String(c.username).trim() !== '' ? String(c.username).trim() : '';
+  if (u) return u;
+  const card = c.card_name != null && String(c.card_name).trim() !== '' ? String(c.card_name).trim() : '';
+  return card || 'N/A';
+}
+
+/** Sales head must have a real director user id (avoids Number(null) === 0) */
+function shopboardRowHasAssignedDirector(row) {
+  const c = row?.creator;
+  if (!c) return false;
+  if (c.director_id == null || c.director_id === '') return false;
+  const n = Number(c.director_id);
+  return Number.isFinite(n) && n > 0;
 }
 
 // Custom toolbar with only columns button
@@ -158,24 +234,6 @@ export default function AreaHeadRequests() {
     endDate: null,
   });
 
-  // Helper function to get vendor name from request data
-  // Backend should include vendor information in the shopboard request response
-  const getVendorName = React.useCallback((row) => {
-    // Check if vendor object exists in the response (backend should include this)
-    if (row.vendor && row.vendor.card_name) {
-      return row.vendor.card_name;
-    }
-    // Fallback: check if vendor_name exists directly
-    if (row.vendor_name) {
-      return row.vendor_name;
-    }
-    // If vendor_code exists but no vendor info, show "Not Assigned"
-    if (row.vendor_code) {
-      return 'Not Assigned';
-    }
-    return 'Not Assigned';
-  }, []);
-  
   // Use rowsState.rows directly since filtering is done on backend
   const filteredRows = rowsState.rows;
 
@@ -203,15 +261,25 @@ export default function AreaHeadRequests() {
   // Store current month budget data (fetched once on page load)
   const [currentMonthBudget, setCurrentMonthBudget] = React.useState(null);
 
-  // Manual approval modal state
-  const [manualApprovalModalOpen, setManualApprovalModalOpen] = React.useState(false);
-  const [manualApprovalReason, setManualApprovalReason] = React.useState('');
-  const [manualApprovalFile, setManualApprovalFile] = React.useState(null);
-  const [manualApprovalLoading, setManualApprovalLoading] = React.useState(false);
-  
   // View manual approval modal state
   const [viewManualApprovalModalOpen, setViewManualApprovalModalOpen] = React.useState(false);
   const [selectedManualApprovalRequest, setSelectedManualApprovalRequest] = React.useState(null);
+
+  // Bulk (multiple) manual approval modal state
+  const [bulkManualApprovalModalOpen, setBulkManualApprovalModalOpen] = React.useState(false);
+  const [bulkManualApprovalReason, setBulkManualApprovalReason] = React.useState('');
+  const [bulkManualApprovalFile, setBulkManualApprovalFile] = React.useState(null);
+  const [bulkManualApprovalLoading, setBulkManualApprovalLoading] = React.useState(false);
+  const [bulkManualApprovalRows, setBulkManualApprovalRows] = React.useState([]);
+
+  // Recipient picker for Send to Directors / Additional Director
+  const [recipientPickerOpen, setRecipientPickerOpen] = React.useState(false);
+  const [recipientPickerMode, setRecipientPickerMode] = React.useState(null); // 'director' | 'additional_director'
+  const [recipientPickerRows, setRecipientPickerRows] = React.useState([]);
+  const [recipientOptions, setRecipientOptions] = React.useState([]);
+  const [selectedRecipientIds, setSelectedRecipientIds] = React.useState([]);
+  const [recipientPickerLoading, setRecipientPickerLoading] = React.useState(false);
+  const [recipientSendLoading, setRecipientSendLoading] = React.useState(false);
 
   // Selection state for manual approval
   const [selectedRequests, setSelectedRequests] = React.useState([]);
@@ -243,7 +311,10 @@ export default function AreaHeadRequests() {
 
   // Action confirmation dialogs
   const [approveDialogOpen, setApproveDialogOpen] = React.useState(false);
+  const [invoiceApproveDialogOpen, setInvoiceApproveDialogOpen] = React.useState(false);
   const [rejectDialogOpen, setRejectDialogOpen] = React.useState(false);
+  // 'complete' → rfq_rejected (re-assign) | 'resubmit' → vendor_rejected (same vendor edits again)
+  const [rejectMode, setRejectMode] = React.useState('complete');
   const [assignDialogOpen, setAssignDialogOpen] = React.useState(false);
   const [reviewAgainDialogOpen, setReviewAgainDialogOpen] = React.useState(false);
   const [commentsDialogOpen, setCommentsDialogOpen] = React.useState(false);
@@ -270,6 +341,11 @@ export default function AreaHeadRequests() {
   const [marketingComments, setMarketingComments] = React.useState([]);
   const [loadingMarketingComments, setLoadingMarketingComments] = React.useState(false);
   const [marketingCommentsDialogOpen, setMarketingCommentsDialogOpen] = React.useState(false);
+
+  // RFQ comments state (vendor thread during RFQ status)
+  const [rfqComments, setRfqComments] = React.useState([]);
+  const [loadingRfqComments, setLoadingRfqComments] = React.useState(false);
+  const [rfqCommentsDialogOpen, setRfqCommentsDialogOpen] = React.useState(false);
   
   // History state for viewing request history
   const [historyDialogOpen, setHistoryDialogOpen] = React.useState(false);
@@ -285,6 +361,30 @@ export default function AreaHeadRequests() {
   const [vendorsError, setVendorsError] = React.useState(null);
   const [selectedVendor, setSelectedVendor] = React.useState(null);
   const [vendorComment, setVendorComment] = React.useState('');
+
+  // Helper function to get vendor name from request data
+  // Backend should include vendor information in the shopboard request response
+  const getVendorName = React.useCallback((row) => {
+    if (row.vendor && (row.vendor.card_name || row.vendor.username)) {
+      return row.vendor.card_name || row.vendor.username;
+    }
+    if (row.vendor_name) {
+      return row.vendor_name;
+    }
+    if (row.vendor_code) {
+      const code = String(row.vendor_code);
+      const match =
+        vendorsLookup.find((v) => String(v.id) === code) ||
+        vendorsLookup.find((v) => String(v.username) === code) ||
+        vendors.find((v) => String(v.id) === code) ||
+        vendors.find((v) => String(v.username) === code);
+      if (match) {
+        return match.card_name || match.name || match.username || code;
+      }
+      return code;
+    }
+    return 'Not Assigned';
+  }, [vendorsLookup, vendors]);
   
   // Dropdown options for edit form
   const [dealers, setDealers] = React.useState([]);
@@ -326,16 +426,22 @@ export default function AreaHeadRequests() {
   }, [canRead, navigate]);
 
   // API call to fetch vendors from users table (SAP users) filtered by dealer district
-  const fetchVendors = React.useCallback(async (dealerDistrict = null) => {
+  // For Manual Survey: pass allVendors=true so backend returns every vendor (no district / no page limit)
+  const fetchVendors = React.useCallback(async (dealerDistrict = null, { allVendors = false } = {}) => {
     setLoadingVendors(true);
     setVendorsError(null);
     
     try {
       // Build API URL with district filter if provided
       let apiUrl = '/api/sap-users';
-      if (dealerDistrict) {
-        apiUrl += `?district=${encodeURIComponent(dealerDistrict)}`;
+      const params = new URLSearchParams();
+      if (allVendors) {
+        params.set('is_manual_survey', 'true');
+      } else if (dealerDistrict) {
+        params.set('district', dealerDistrict);
       }
+      const qs = params.toString();
+      if (qs) apiUrl += `?${qs}`;
       
       const response = await get(apiUrl);
       
@@ -357,7 +463,11 @@ export default function AreaHeadRequests() {
         }));
         
         setVendors(vendorData);
-        console.log(`SAP vendors loaded for district "${dealerDistrict || 'all'}":`, vendorData.length, 'vendors');
+        console.log(
+          allVendors
+            ? `SAP vendors loaded (manual survey — all): ${vendorData.length}`
+            : `SAP vendors loaded for district "${dealerDistrict || 'all'}": ${vendorData.length} vendors`
+        );
       } else {
         throw new Error('Invalid vendors data format');
       }
@@ -379,7 +489,13 @@ export default function AreaHeadRequests() {
 
   // Load vendors when assign dialog opens
   React.useEffect(() => {
-    if (assignDialogOpen && requestToAction?.dealer?.district) {
+    if (!assignDialogOpen || !requestToAction) return;
+    // Manual surveys have no SAP dealer district — show all vendors
+    if (requestToAction.is_manual_survey) {
+      fetchVendors(null, { allVendors: true });
+      return;
+    }
+    if (requestToAction.dealer?.district) {
       fetchVendors(requestToAction.dealer.district);
     }
   }, [assignDialogOpen, fetchVendors, requestToAction]);
@@ -483,23 +599,18 @@ export default function AreaHeadRequests() {
   const calculateTotalCost = React.useCallback((requestItems, requestTypes) => {
     if (!requestItems || !Array.isArray(requestItems)) return 0;
     
-    const total = requestItems.reduce((sum, it) => {
+      const total = requestItems.reduce((sum, it) => {
       const selectedRequestType = requestTypes.find(rt => rt.id === it.request_type_id);
       const isFees = selectedRequestType?.request_type === 'fees';
       
-      // For fees type: use price directly
+      // For fees type: use price directly (already includes quantity if scaled)
       if (isFees) {
         const price = parseFloat(it.price) || 0;
         return sum + (isNaN(price) ? 0 : price);
       }
       
-      // For manual and fixed: calculate area × price_per_sqft
-      const widthFt = parseFloat(it.width) || 0;
-      const heightFt = parseFloat(it.height) || 0;
-      const areaSqft = widthFt * heightFt;
-      const pricePerSqft = parseFloat(it.price_per_sqft) || 0;
-      const itemTotal = areaSqft * pricePerSqft;
-      return sum + (isNaN(itemTotal) ? 0 : itemTotal);
+      const itemTotal = calcFixedOrManualTotal(it, selectedRequestType);
+      return sum + (itemTotal === '' ? 0 : itemTotal);
     }, 0);
     
     return total;
@@ -726,12 +837,10 @@ export default function AreaHeadRequests() {
       // Check if any request has selectable status based on user permissions
       let shouldShowSelection = false;
       if (canManualApproval) {
-        // Show selection column if there are:
-        // - ceo_pending requests (where email not sent)
-        // - invoice_sent requests (always)
-        const hasCeoPending = requestsData.some(request => request.status === 'ceo_pending' && request.is_email !== true);
-        const hasInvoiceSent = requestsData.some(request => request.status === 'invoice_sent');
-        shouldShowSelection = hasCeoPending || hasInvoiceSent;
+        // Show selection column if there are ceo_pending or invoice/payment-eligible requests
+        const hasCeoPending = requestsData.some(request => isEmailApprovalPendingStatus(request.status));
+        const hasReleasePaymentEligible = requestsData.some(request => isBulkReleasePaymentStatus(request.status));
+        shouldShowSelection = hasCeoPending || hasReleasePaymentEligible;
       }
       if (canPaymentRelease) {
         const hasSubmittedForPayment = requestsData.some(request => request.status === SHOPBOARD_REQUEST_STATUS.SUBMITTED_FOR_PAYMENT);
@@ -819,7 +928,9 @@ export default function AreaHeadRequests() {
   }, [hasReadApprovedRequestPermission, fetchFullRequest]);
 
   const handleEdit = React.useCallback(async (requestData) => {
-    if (!canUpdate) return;
+    const canEditInvoiceStatuses =
+      canManualApproval && isInvoiceReleaseStatus(requestData?.status);
+    if (!canUpdate && !canEditInvoiceStatuses) return;
     setLoadingRequestDetails(true);
     try {
       // Edit modal: includeFiles=edit (site_photo, old_board_photo, vendor_quotation only; no survey_form)
@@ -836,7 +947,8 @@ export default function AreaHeadRequests() {
           price: item.price,
           price_per_sqft: item.price_per_square_foot !== null && item.price_per_square_foot !== undefined
             ? String(item.price_per_square_foot)
-            : ''
+            : '',
+          quantity: item.quantity != null && item.quantity !== '' ? String(item.quantity) : '',
         };
       });
 
@@ -872,7 +984,7 @@ export default function AreaHeadRequests() {
     } finally {
       setLoadingRequestDetails(false);
     }
-  }, [canUpdate, fetchFullRequest]);
+  }, [canUpdate, canManualApproval, fetchFullRequest]);
 
   const handleApprove = React.useCallback((requestData) => {
     if (!canApprove) return;
@@ -880,18 +992,45 @@ export default function AreaHeadRequests() {
     setApproveDialogOpen(true);
   }, [canApprove]);
 
-  const handleReject = React.useCallback((requestData) => {
-    if (!canReject) return;
+  const handleApproveInvoice = React.useCallback((requestData) => {
+    if (!canRead || canManualApproval) return;
     setRequestToAction(requestData);
+    setInvoiceApproveDialogOpen(true);
+  }, [canRead, canManualApproval]);
+
+  // Statuses that show two reject options (complete vs forward/resubmit to vendor)
+  const isTwoOptionRejectStatus = React.useCallback((status) => {
+    return (
+      status === 'Rfq' ||
+      status === SHOPBOARD_REQUEST_STATUS.RFQ ||
+      status === 'quotation sent' ||
+      status === SHOPBOARD_REQUEST_STATUS.QUOTATION_SENT ||
+      status === 'under_review' ||
+      status === SHOPBOARD_REQUEST_STATUS.UNDER_REVIEW ||
+      isEmailApprovalPendingStatus(status) ||
+      isEmailRoleRejectedStatus(status)
+    );
+  }, []);
+
+  const handleReject = React.useCallback((requestData) => {
+    // CEO / Director / Additional Director rejected → reject modal for manual_approval only
+    if (isEmailRoleRejectedStatus(requestData?.status)) {
+      if (!canManualApproval) return;
+    } else if (!canReject) {
+      return;
+    }
+    setRequestToAction(requestData);
+    setRejectMode('complete');
     setRejectDialogOpen(true);
-  }, [canReject]);
+  }, [canReject, canManualApproval]);
 
   const handleAssign = React.useCallback((requestData) => {
     if (!canAssign) return;
     
-    // Allow assignment for both processing and not decided requests
-    if (requestData.status !== 'processing' && requestData.status !== 'not decided') {
-      toast.error('Only processing or not decided requests can be assigned to vendors', {
+    // Allow assignment for processing, not decided, and RFQ-rejected (re-assign)
+    const assignableStatuses = ['processing', 'not decided', 'rfq_rejected', SHOPBOARD_REQUEST_STATUS.RFQ_REJECTED];
+    if (!assignableStatuses.includes(requestData.status)) {
+      toast.error('Only processing, not decided, or RFQ rejected requests can be assigned to vendors', {
         position: "top-right",
         autoClose: 5000,
         hideProgressBar: false,
@@ -992,11 +1131,24 @@ export default function AreaHeadRequests() {
 
   const handleManualApproval = React.useCallback(async (requestData) => {
     if (!canManualApproval) return;
+    if (!isEmailApprovalPendingStatus(requestData.status)) {
+      toast.warning('Manual approval only applies to CEO Pending requests.', {
+        position: 'top-right',
+        autoClose: 5000,
+        hideProgressBar: false,
+        closeOnClick: true,
+        pauseOnHover: true,
+        draggable: true,
+      });
+      return;
+    }
     setLoadingRequestDetails(true);
     try {
       const full = await fetchFullRequest(requestData.id, 'manual_approval');
-      setSelectedRequest(full);
-      setManualApprovalModalOpen(true);
+      setBulkManualApprovalRows([full]);
+      setBulkManualApprovalReason('');
+      setBulkManualApprovalFile(null);
+      setBulkManualApprovalModalOpen(true);
     } catch (e) {
       toast.error('Failed to load request details', {
         position: 'top-right',
@@ -1060,10 +1212,15 @@ export default function AreaHeadRequests() {
   }, [canRead, hasReadApprovedRequestPermission, fetchFullRequest]);
 
   const handleOpenRejectInvoice = React.useCallback((requestData) => {
-    if (!canApprovalAction) return;
+    const isFinanceRejected = requestData?.status === SHOPBOARD_REQUEST_STATUS.FINANCE_REJECTED;
+    if (isFinanceRejected) {
+      if (!canManualApproval) return;
+    } else if (!canApprovalAction && !canManualApproval) {
+      return;
+    }
     setRejectInvoiceTarget(requestData);
     setRejectInvoiceModalOpen(true);
-  }, [canApprovalAction]);
+  }, [canApprovalAction, canManualApproval]);
 
   const handleViewOldPurchases = React.useCallback((requestData) => {
     if (!canRead) return;
@@ -1088,17 +1245,30 @@ export default function AreaHeadRequests() {
     setOldPurchasesModalOpen(true);
   }, [canRead]);
 
-  // Open payment summary modal for selected "Submitted for Payment" requests
+  const isProcessPaymentStatus = React.useCallback((status) => {
+    if (canPaymentRelease && status === SHOPBOARD_REQUEST_STATUS.SUBMITTED_FOR_PAYMENT) {
+      return true;
+    }
+    if (canManualApproval && isBulkReleasePaymentStatus(status)) {
+      return true;
+    }
+    return false;
+  }, [canPaymentRelease, canManualApproval]);
+
+  // Open payment summary modal for processable statuses
+  // payment_release: Submitted for Payment
+  // manual_approval: Invoice Received / Executive verified / Finance Rejected
   const handleOpenPaymentSummary = React.useCallback(() => {
-    if (!canPaymentRelease || !selectedRequests || selectedRequests.length === 0) return;
+    if ((!canPaymentRelease && !canManualApproval) || !selectedRequests || selectedRequests.length === 0) return;
     
     const selectedRequestObjects = filteredRows.filter(row => selectedRequests.includes(row.id));
-    const submittedForPaymentRequests = selectedRequestObjects.filter(
-      req => req.status === SHOPBOARD_REQUEST_STATUS.SUBMITTED_FOR_PAYMENT
-    );
+    const processableRequests = selectedRequestObjects.filter(req => isProcessPaymentStatus(req.status));
     
-    if (submittedForPaymentRequests.length === 0) {
-      toast.warning('Please select requests with "Submitted for Payment" status', {
+    if (processableRequests.length === 0) {
+      const allowedLabels = [];
+      if (canPaymentRelease) allowedLabels.push('"Submitted for Payment"');
+      if (canManualApproval) allowedLabels.push('"Invoice Received", "Executive verified", or "Finance Rejected"');
+      toast.warning(`Please select requests with ${allowedLabels.join(' or ')} status`, {
         position: "top-right",
         autoClose: 5000,
         hideProgressBar: false,
@@ -1110,12 +1280,12 @@ export default function AreaHeadRequests() {
     }
     
     // Calculate total and prepare individual invoice data
-    const totalAmount = submittedForPaymentRequests.reduce((sum, req) => {
+    const totalAmount = processableRequests.reduce((sum, req) => {
       const cost = parseFloat(req.total_cost) || 0;
       return sum + cost;
     }, 0);
     
-    const invoiceDetails = submittedForPaymentRequests.map(req => ({
+    const invoiceDetails = processableRequests.map(req => ({
       id: req.id,
       dealerName: req.dealer?.name || 'N/A',
       dealerCode: req.dealer?.code || 'N/A',
@@ -1129,11 +1299,11 @@ export default function AreaHeadRequests() {
     setPaymentSummaryData({
       totalAmount,
       invoiceDetails,
-      requestIds: submittedForPaymentRequests.map(req => req.id),
-      fullRequestsData: submittedForPaymentRequests, // Include full request data for Excel generation
+      requestIds: processableRequests.map(req => req.id),
+      fullRequestsData: processableRequests, // Include full request data for Excel generation
     });
     setPaymentSummaryModalOpen(true);
-  }, [canPaymentRelease, selectedRequests, filteredRows, getVendorName]);
+  }, [canPaymentRelease, canManualApproval, selectedRequests, filteredRows, getVendorName, isProcessPaymentStatus]);
 
   const handleConfirmRejectInvoice = React.useCallback(async (comment) => {
     if (!rejectInvoiceTarget) return;
@@ -1175,13 +1345,36 @@ export default function AreaHeadRequests() {
     }
   }, [rejectInvoiceTarget, post, loadRequests]);
 
-  const handleManualApprovalSubmit = React.useCallback(async () => {
-    if (!selectedRequest) return;
-    
-    // Validate manual approval reason is provided
-    if (!manualApprovalReason || manualApprovalReason.trim() === '') {
+  const handleOpenBulkManualApproval = React.useCallback(() => {
+    if (!canManualApproval) return;
+
+    const rows = filteredRows.filter((row) => selectedRequests.includes(row.id));
+    const ceoPendingOnly = rows.filter((req) => isEmailApprovalPendingStatus(req.status));
+
+    if (ceoPendingOnly.length === 0) {
+      toast.warning('Please select requests with "CEO Pending" status to manually approve', {
+        position: 'top-right',
+        autoClose: 5000,
+        hideProgressBar: false,
+        closeOnClick: true,
+        pauseOnHover: true,
+        draggable: true,
+      });
+      return;
+    }
+
+    setBulkManualApprovalRows(ceoPendingOnly);
+    setBulkManualApprovalReason('');
+    setBulkManualApprovalFile(null);
+    setBulkManualApprovalModalOpen(true);
+  }, [canManualApproval, filteredRows, selectedRequests]);
+
+  const handleBulkManualApprovalSubmit = React.useCallback(async () => {
+    if (!bulkManualApprovalRows || bulkManualApprovalRows.length === 0) return;
+
+    if (!bulkManualApprovalReason || bulkManualApprovalReason.trim() === '') {
       toast.error('Manual approval reason is required', {
-        position: "top-right",
+        position: 'top-right',
         autoClose: 3000,
         hideProgressBar: false,
         closeOnClick: true,
@@ -1190,49 +1383,44 @@ export default function AreaHeadRequests() {
       });
       return;
     }
-    
-    setManualApprovalLoading(true);
+
+    setBulkManualApprovalLoading(true);
     try {
-      // Create FormData for file upload
       const formData = new FormData();
-      
-      // Add request data
-      formData.append('request_id', selectedRequest.id);
-      formData.append('manual_approval_reason', manualApprovalReason);
-      
-      // Add file if provided
-      if (manualApprovalFile) {
-        formData.append('manual_approval_file', manualApprovalFile);
+      formData.append('requestIds', JSON.stringify(bulkManualApprovalRows.map((row) => row.id)));
+      formData.append('manual_approval_reason', bulkManualApprovalReason);
+      if (bulkManualApprovalFile) {
+        formData.append('manual_approval_file', bulkManualApprovalFile);
       }
 
-      // Call the manual approval API with FormData
-      const response = await upload(`/api/shopboard-requests/${selectedRequest.id}/approvals/manual-approve`, formData);
+      const response = await upload('/api/manual-approval-batches', formData);
 
       if (response.success) {
-        toast.success('Manual approval submitted successfully!', {
-          position: "top-right",
-          autoClose: 3000,
-          hideProgressBar: false,
-          closeOnClick: true,
-          pauseOnHover: true,
-          draggable: true,
-        });
-        
-        // Close modal and reset form
-        setManualApprovalModalOpen(false);
-        setManualApprovalReason('');
-        setManualApprovalFile(null);
-        setSelectedRequest(null);
-        
-        // Refresh the data
+        toast.success(
+          `${response.data?.total_requests || bulkManualApprovalRows.length} request(s) manually approved (Batch ${response.data?.batch_number || ''})`,
+          {
+            position: 'top-right',
+            autoClose: 4000,
+            hideProgressBar: false,
+            closeOnClick: true,
+            pauseOnHover: true,
+            draggable: true,
+          }
+        );
+
+        setBulkManualApprovalModalOpen(false);
+        setBulkManualApprovalReason('');
+        setBulkManualApprovalFile(null);
+        setBulkManualApprovalRows([]);
+        setSelectedRequests([]);
         loadRequests();
       } else {
-        throw new Error(response.message || 'Manual approval failed');
+        throw new Error(response.message || 'Bulk manual approval failed');
       }
     } catch (error) {
-      console.error('Error submitting manual approval:', error);
-      toast.error('Failed to submit manual approval. Please try again.', {
-        position: "top-right",
+      console.error('Error submitting bulk manual approval:', error);
+      toast.error(`Failed to submit manual approval: ${error.message}`, {
+        position: 'top-right',
         autoClose: 5000,
         hideProgressBar: false,
         closeOnClick: true,
@@ -1240,9 +1428,9 @@ export default function AreaHeadRequests() {
         draggable: true,
       });
     } finally {
-      setManualApprovalLoading(false);
+      setBulkManualApprovalLoading(false);
     }
-  }, [selectedRequest, manualApprovalReason, manualApprovalFile, upload, loadRequests]);
+  }, [bulkManualApprovalRows, bulkManualApprovalReason, bulkManualApprovalFile, upload, loadRequests]);
 
   // Bulk send to CEO handler
   const handleBulkSendToCEO = React.useCallback(async () => {
@@ -1253,7 +1441,7 @@ export default function AreaHeadRequests() {
     
     // Filter to only ceo_pending status requests (as per button logic) and exclude requests where email already sent
     const ceoPendingRequests = selectedRequestObjects.filter(req => 
-      req.status === 'ceo_pending' && req.is_email !== true
+      isEmailApprovalPendingStatus(req.status) && req.is_email !== true
     );
     
     if (ceoPendingRequests.length === 0) {
@@ -1377,58 +1565,442 @@ export default function AreaHeadRequests() {
     }
   }, [selectedRequests, filteredRows, post, loadRequests, get]);
 
-  // Bulk release payment handler (for invoice_sent -> Submitted for Payment)
-  const handleBulkReleasePayment = React.useCallback(async () => {
+  // Bulk notify directors: Manual Survey → recipient picker; regular → assigned director (legacy)
+  const handleBulkSendToDirectors = React.useCallback(async () => {
+    if (!canManualApproval) return;
     if (!selectedRequests || selectedRequests.length === 0) return;
-    
-    setIsLoading(true);
-    const selectedRequestObjects = filteredRows.filter(row => selectedRequests.includes(row.id));
-    
-    // Filter to only invoice_sent status requests
-    const invoiceSentRequests = selectedRequestObjects.filter(req => req.status === 'invoice_sent');
-    
-    if (invoiceSentRequests.length === 0) {
-      toast.warning('Please select requests with "Invoice Received" status to release payment', {
-        position: "top-right",
-        autoClose: 5000,
-        hideProgressBar: false,
-        closeOnClick: true,
-        pauseOnHover: true,
-        draggable: true,
-      });
-      setIsLoading(false);
-      return;
-    }
-    
-    try {
-      // Make one API call to bulk release payment for all requests
-      const requestIds = invoiceSentRequests.map(req => req.id);
-      
-      const response = await post('/api/shopboard-requests/bulk-release-payment', {
-        requestIds: requestIds
-      });
-      
-      if (response.success) {
-        toast.success(`Payment released for ${response.data.updatedCount} request(s) successfully! Email notification sent.`, {
-          position: "top-right",
-          autoClose: 3000,
+
+    const selectedRequestObjects = filteredRows.filter((row) => selectedRequests.includes(row.id));
+    const ceoPendingOnly = selectedRequestObjects.filter(
+      (req) => isEmailApprovalPendingStatus(req.status) && req.is_director_email_sent !== true
+    );
+
+    if (ceoPendingOnly.length === 0) {
+      const hasDirectorEmailSent = selectedRequestObjects.some((req) => req.is_director_email_sent === true);
+      if (hasDirectorEmailSent) {
+        toast.warning(
+          'Cannot send to directors for requests that have already been emailed. Please deselect those requests.',
+          {
+            position: 'top-right',
+            autoClose: 5000,
+            hideProgressBar: false,
+            closeOnClick: true,
+            pauseOnHover: true,
+            draggable: true,
+          }
+        );
+      } else {
+        toast.warning('Please select one or more requests with "CEO Pending" status.', {
+          position: 'top-right',
+          autoClose: 5000,
           hideProgressBar: false,
           closeOnClick: true,
           pauseOnHover: true,
           draggable: true,
         });
-        
-        // Clear selection and refresh data
+      }
+      return;
+    }
+
+    if (ceoPendingOnly.length !== selectedRequestObjects.length) {
+      const hasNonCeoPending = selectedRequestObjects.some((req) => !isEmailApprovalPendingStatus(req.status));
+      toast.warning(
+        hasNonCeoPending
+          ? 'Send to Directors only applies to CEO Pending requests. Deselect other statuses.'
+          : 'Send to Directors only applies to CEO Pending requests not yet emailed to directors. Deselect already-emailed requests.',
+        {
+          position: 'top-right',
+          autoClose: 5000,
+          hideProgressBar: false,
+          closeOnClick: true,
+          pauseOnHover: true,
+          draggable: true,
+        }
+      );
+      return;
+    }
+
+    const hasSurvey = ceoPendingOnly.some((r) => !!r.is_manual_survey);
+    const hasRegular = ceoPendingOnly.some((r) => !r.is_manual_survey);
+    if (hasSurvey && hasRegular) {
+      toast.warning(
+        'Cannot mix Manual Survey requests with other requests. Select only Manual Survey, or only regular requests.',
+        {
+          position: 'top-right',
+          autoClose: 6000,
+          hideProgressBar: false,
+          closeOnClick: true,
+          pauseOnHover: true,
+          draggable: true,
+        }
+      );
+      return;
+    }
+
+    // Manual Survey only: pick director(s) before sending
+    if (hasSurvey) {
+      setRecipientPickerMode('director');
+      setRecipientPickerRows(ceoPendingOnly);
+      setSelectedRecipientIds([]);
+      setRecipientOptions([]);
+      setRecipientPickerOpen(true);
+      setRecipientPickerLoading(true);
+      try {
+        const res = await get('/api/sap-users/directors');
+        const list = res?.success && Array.isArray(res.data) ? res.data : [];
+        setRecipientOptions(list.filter((u) => u && u.id));
+        if (list.length === 0) {
+          toast.warning('No active directors found. Create director users first.', {
+            position: 'top-right',
+            autoClose: 5000,
+          });
+        }
+      } catch (err) {
+        console.error('Failed to load directors:', err);
+        toast.error('Failed to load directors', { position: 'top-right', autoClose: 5000 });
+        setRecipientPickerOpen(false);
+      } finally {
+        setRecipientPickerLoading(false);
+      }
+      return;
+    }
+
+    // Regular requests: send to each sales head's assigned director (legacy)
+    const missingDirector = ceoPendingOnly.filter((req) => !shopboardRowHasAssignedDirector(req));
+    if (missingDirector.length > 0) {
+      const lines = missingDirector.map(
+        (r) => `Request #${r.id} — Created by: ${getShopboardCreatedByDisplay(r)} (no director assigned)`
+      );
+      const maxLines = 25;
+      const shown = lines.slice(0, maxLines);
+      const overflow = lines.length > maxLines ? `\n… and ${lines.length - maxLines} more` : '';
+      toast.warning(
+        `Assign a director in Sales Head Management for these sales heads first.\n\n${shown.join('\n')}${overflow}`,
+        {
+          position: 'top-right',
+          autoClose: 10000,
+          hideProgressBar: false,
+          closeOnClick: true,
+          pauseOnHover: true,
+          draggable: true,
+          style: { whiteSpace: 'pre-line' },
+        }
+      );
+      return;
+    }
+
+    const baseUrlWithPath = (window.location.origin || 'http://localhost:3000') + BASENAME;
+
+    setIsLoading(true);
+    try {
+      const byDirectorId = new Map();
+      for (const req of ceoPendingOnly) {
+        const did = Number(req.creator.director_id);
+        if (!byDirectorId.has(did)) byDirectorId.set(did, []);
+        byDirectorId.get(did).push(req);
+      }
+
+      const groups = await Promise.all(
+        [...byDirectorId.entries()].map(async ([directorId, reqs]) => {
+          const requestsWithTokens = await Promise.all(
+            reqs.map(async (request) => {
+              try {
+                const [viewTokenResponse, rejectTokenResponse] = await Promise.all([
+                  get(`/api/shopboard-requests/${request.id}/generate-view-token`),
+                  get(`/api/shopboard-requests/${request.id}/generate-reject-token`),
+                ]);
+                return {
+                  ...request,
+                  viewToken: viewTokenResponse.success ? viewTokenResponse.data.token : null,
+                  rejectToken: rejectTokenResponse.success ? rejectTokenResponse.data.token : null,
+                };
+              } catch (err) {
+                console.error(`Error generating tokens for request ${request.id}:`, err);
+                return { ...request, viewToken: null, rejectToken: null };
+              }
+            })
+          );
+
+          const emailRequests = requestsWithTokens.map((request) => ({
+            id: request.id,
+            dealerName: request.dealer?.name || 'N/A',
+            dealerRegion: request.dealer?.district || 'N/A',
+            vendorName: request.vendor?.card_name || request.vendor_name || 'N/A',
+            totalCost: request.total_cost || 0,
+            viewToken: request.viewToken,
+            rejectToken: request.rejectToken,
+            requestItems: (request.requestItems || []).map((item) => ({
+              requestType: {
+                name: `${item.requestType?.name || 'N/A'}(${item.width || 'N/A'} x ${item.height || 'N/A'})`,
+              },
+              width: item.width,
+              height: item.height,
+            })),
+          }));
+
+          return {
+            directorId,
+            baseUrl: baseUrlWithPath,
+            backendUrl: BASE_URL,
+            requests: emailRequests,
+          };
+        })
+      );
+
+      const response = await post('/api/shopboard-requests/send-to-directors', { groups });
+
+      if (response.success) {
+        toast.success(
+          response.message ||
+            `Director notification queued for ${ceoPendingOnly.length} request(s).`,
+          {
+            position: 'top-right',
+            autoClose: 4000,
+            hideProgressBar: false,
+            closeOnClick: true,
+            pauseOnHover: true,
+            draggable: true,
+          }
+        );
         setSelectedRequests([]);
         loadRequests();
       } else {
-        throw new Error(response.message || 'Failed to release payment');
+        throw new Error(response.message || 'Failed to notify directors');
       }
     } catch (error) {
-      console.error('Error releasing payment:', error);
-      toast.error(`Failed to release payment: ${error.message}`, {
-        position: "top-right",
-        autoClose: 5000,
+      let displayMessage = error.message || 'Failed to notify directors';
+      try {
+        const parsed = JSON.parse(error.message);
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.message) displayMessage = parsed.message;
+          if (Array.isArray(parsed.issues) && parsed.issues.length > 0) {
+            const rowById = new Map(ceoPendingOnly.map((r) => [r.id, r]));
+            const createdBySuffix = (requestId) => {
+              const row = requestId != null ? rowById.get(requestId) : null;
+              const label = row ? getShopboardCreatedByDisplay(row) : null;
+              return label && label !== 'N/A' ? ` — Created by: ${label}` : '';
+            };
+            const lines = parsed.issues.map((i) => {
+              const reqPart = i.requestId != null ? `Request #${i.requestId}: ` : '';
+              const cb = createdBySuffix(i.requestId);
+              const createdByLabel =
+                i.requestId != null && rowById.has(i.requestId)
+                  ? getShopboardCreatedByDisplay(rowById.get(i.requestId))
+                  : i.salesHeadName || (i.salesHeadId != null ? `Sales head #${i.salesHeadId}` : null);
+              if (i.issue === 'no_creator') {
+                return `${reqPart}No sales head (created_by) on this request`;
+              }
+              if (i.issue === 'director_mismatch') {
+                return `${reqPart}${i.detail || 'Director grouping does not match server data'}${cb}`;
+              }
+              if (i.issue === 'director_not_found') {
+                return `${reqPart}${i.detail || 'Director not found'}${cb}`;
+              }
+              if (i.issue === 'no_director_email') {
+                const who = createdByLabel && createdByLabel !== 'N/A' ? `Created by: ${createdByLabel}` : 'Sales head';
+                return `${reqPart}${who} — we do not find any email against the assigned director (${i.directorName || 'director'}). Assign an email in Sales Head Management.`;
+              }
+              if (i.issue === 'no_director_assigned') {
+                const who = createdByLabel && createdByLabel !== 'N/A' ? `Created by: ${createdByLabel}` : 'Sales head';
+                return `${reqPart}${who} — no director assigned. Assign a director on the Sales Head Management page.`;
+              }
+              const name = i.salesHeadName || (i.salesHeadId != null ? `Sales head #${i.salesHeadId}` : 'Request');
+              return `${reqPart}${name}${i.detail ? ` — ${i.detail}` : ''}${cb}`;
+            });
+            const unique = [...new Set(lines)];
+            if (unique.length) {
+              displayMessage = `${displayMessage}\n\n${unique.join('\n')}`;
+            }
+          }
+        }
+      } catch {
+        /* keep displayMessage */
+      }
+      toast.error(displayMessage, {
+        position: 'top-right',
+        autoClose: 12000,
+        hideProgressBar: false,
+        closeOnClick: true,
+        pauseOnHover: true,
+        draggable: true,
+        style: { whiteSpace: 'pre-line' },
+      });
+    } finally {
+      setIsLoading(false);
+    }
+  }, [canManualApproval, selectedRequests, filteredRows, post, loadRequests, get]);
+
+  // Additional directors: Manual Survey → recipient picker; regular → all additional directors (legacy)
+  const handleBulkSendToAdditionalDirectors = React.useCallback(async () => {
+    if (!canManualApproval) return;
+    if (!selectedRequests || selectedRequests.length === 0) return;
+
+    const selectedRequestObjects = filteredRows.filter((row) => selectedRequests.includes(row.id));
+    const ceoPendingOnly = selectedRequestObjects.filter(
+      (req) => isEmailApprovalPendingStatus(req.status) && req.is_additional_director_email_sent !== true
+    );
+
+    if (ceoPendingOnly.length === 0) {
+      const hasAdditionalDirectorEmailSent = selectedRequestObjects.some(
+        (req) => req.is_additional_director_email_sent === true
+      );
+      if (hasAdditionalDirectorEmailSent) {
+        toast.warning(
+          'Cannot send to additional director for requests that have already been emailed. Please deselect those requests.',
+          {
+            position: 'top-right',
+            autoClose: 5000,
+            hideProgressBar: false,
+            closeOnClick: true,
+            pauseOnHover: true,
+            draggable: true,
+          }
+        );
+      } else {
+        toast.warning('Please select one or more requests with "CEO Pending" status.', {
+          position: 'top-right',
+          autoClose: 5000,
+          hideProgressBar: false,
+          closeOnClick: true,
+          pauseOnHover: true,
+          draggable: true,
+        });
+      }
+      return;
+    }
+
+    if (ceoPendingOnly.length !== selectedRequestObjects.length) {
+      const hasNonCeoPending = selectedRequestObjects.some((req) => !isEmailApprovalPendingStatus(req.status));
+      toast.warning(
+        hasNonCeoPending
+          ? 'Send to Additional Director only applies to CEO Pending requests. Deselect other statuses.'
+          : 'Send to Additional Director only applies to CEO Pending requests not yet emailed. Deselect already-emailed requests.',
+        {
+          position: 'top-right',
+          autoClose: 5000,
+          hideProgressBar: false,
+          closeOnClick: true,
+          pauseOnHover: true,
+          draggable: true,
+        }
+      );
+      return;
+    }
+
+    const hasSurvey = ceoPendingOnly.some((r) => !!r.is_manual_survey);
+    const hasRegular = ceoPendingOnly.some((r) => !r.is_manual_survey);
+    if (hasSurvey && hasRegular) {
+      toast.warning(
+        'Cannot mix Manual Survey requests with other requests. Select only Manual Survey, or only regular requests.',
+        {
+          position: 'top-right',
+          autoClose: 6000,
+          hideProgressBar: false,
+          closeOnClick: true,
+          pauseOnHover: true,
+          draggable: true,
+        }
+      );
+      return;
+    }
+
+    // Manual Survey only: pick additional director(s) before sending
+    if (hasSurvey) {
+      setRecipientPickerMode('additional_director');
+      setRecipientPickerRows(ceoPendingOnly);
+      setSelectedRecipientIds([]);
+      setRecipientOptions([]);
+      setRecipientPickerOpen(true);
+      setRecipientPickerLoading(true);
+      try {
+        const res = await get('/api/sap-users/additional-directors');
+        const list = res?.success && Array.isArray(res.data) ? res.data : [];
+        setRecipientOptions(list.filter((u) => u && u.id));
+        if (list.length === 0) {
+          toast.warning('No active additional directors found.', {
+            position: 'top-right',
+            autoClose: 5000,
+          });
+        }
+      } catch (err) {
+        console.error('Failed to load additional directors:', err);
+        toast.error('Failed to load additional directors', { position: 'top-right', autoClose: 5000 });
+        setRecipientPickerOpen(false);
+      } finally {
+        setRecipientPickerLoading(false);
+      }
+      return;
+    }
+
+    // Regular requests: email all additional directors (legacy)
+    const baseUrlWithPath = (window.location.origin || 'http://localhost:3000') + BASENAME;
+
+    setIsLoading(true);
+    try {
+      const requestsWithTokens = await Promise.all(
+        ceoPendingOnly.map(async (request) => {
+          try {
+            const [viewTokenResponse, rejectTokenResponse] = await Promise.all([
+              get(`/api/shopboard-requests/${request.id}/generate-view-token`),
+              get(`/api/shopboard-requests/${request.id}/generate-reject-token`),
+            ]);
+            return {
+              ...request,
+              viewToken: viewTokenResponse.success ? viewTokenResponse.data.token : null,
+              rejectToken: rejectTokenResponse.success ? rejectTokenResponse.data.token : null,
+            };
+          } catch (err) {
+            console.error(`Error generating tokens for request ${request.id}:`, err);
+            return { ...request, viewToken: null, rejectToken: null };
+          }
+        })
+      );
+
+      const emailRequests = requestsWithTokens.map((request) => ({
+        id: request.id,
+        dealerName: request.dealer?.name || 'N/A',
+        dealerRegion: request.dealer?.district || 'N/A',
+        vendorName: request.vendor?.card_name || request.vendor_name || 'N/A',
+        totalCost: request.total_cost || 0,
+        viewToken: request.viewToken,
+        rejectToken: request.rejectToken,
+        requestItems: (request.requestItems || []).map((item) => ({
+          requestType: {
+            name: `${item.requestType?.name || 'N/A'}(${item.width || 'N/A'} x ${item.height || 'N/A'})`,
+          },
+          width: item.width,
+          height: item.height,
+        })),
+      }));
+
+      const response = await post('/api/shopboard-requests/send-to-additional-directors', {
+        baseUrl: baseUrlWithPath,
+        backendUrl: BASE_URL,
+        requests: emailRequests,
+      });
+
+      if (response.success) {
+        toast.success(
+          response.message ||
+            `Additional director notification queued for ${ceoPendingOnly.length} request(s).`,
+          {
+            position: 'top-right',
+            autoClose: 4000,
+            hideProgressBar: false,
+            closeOnClick: true,
+            pauseOnHover: true,
+            draggable: true,
+          }
+        );
+        setSelectedRequests([]);
+        loadRequests();
+      } else {
+        throw new Error(response.message || 'Failed to notify additional directors');
+      }
+    } catch (error) {
+      toast.error(error.message || 'Failed to notify additional directors', {
+        position: 'top-right',
+        autoClose: 8000,
         hideProgressBar: false,
         closeOnClick: true,
         pauseOnHover: true,
@@ -1437,10 +2009,125 @@ export default function AreaHeadRequests() {
     } finally {
       setIsLoading(false);
     }
-  }, [selectedRequests, filteredRows, post, loadRequests]);
+  }, [canManualApproval, selectedRequests, filteredRows, post, loadRequests, get]);
+
+  const handleConfirmRecipientSend = React.useCallback(async () => {
+    if (!recipientPickerMode || recipientPickerRows.length === 0) return;
+    if (!selectedRecipientIds.length) {
+      toast.warning(
+        recipientPickerMode === 'director'
+          ? 'Please select a director.'
+          : 'Please select an additional director.',
+        { position: 'top-right', autoClose: 4000 }
+      );
+      return;
+    }
+
+    const baseUrlWithPath = (window.location.origin || 'http://localhost:3000') + BASENAME;
+    setRecipientSendLoading(true);
+    try {
+      const requestsWithTokens = await Promise.all(
+        recipientPickerRows.map(async (request) => {
+          try {
+            const [viewTokenResponse, rejectTokenResponse] = await Promise.all([
+              get(`/api/shopboard-requests/${request.id}/generate-view-token`),
+              get(`/api/shopboard-requests/${request.id}/generate-reject-token`),
+            ]);
+            return {
+              ...request,
+              viewToken: viewTokenResponse.success ? viewTokenResponse.data.token : null,
+              rejectToken: rejectTokenResponse.success ? rejectTokenResponse.data.token : null,
+            };
+          } catch (err) {
+            console.error(`Error generating tokens for request ${request.id}:`, err);
+            return { ...request, viewToken: null, rejectToken: null };
+          }
+        })
+      );
+
+      const emailRequests = requestsWithTokens.map((request) => ({
+        id: request.id,
+        dealerName: request.dealer?.name || request.dealer_code_temp || 'N/A',
+        dealerRegion: request.dealer?.district || request.region || 'N/A',
+        vendorName: request.vendor?.card_name || request.vendor_name || 'N/A',
+        totalCost: request.total_cost || 0,
+        viewToken: request.viewToken,
+        rejectToken: request.rejectToken,
+        requestItems: (request.requestItems || []).map((item) => ({
+          requestType: {
+            name: `${item.requestType?.name || 'N/A'}(${item.width || 'N/A'} x ${item.height || 'N/A'})`,
+          },
+          width: item.width,
+          height: item.height,
+        })),
+      }));
+
+      let response;
+      if (recipientPickerMode === 'director') {
+        response = await post('/api/shopboard-requests/send-to-directors', {
+          recipientSelection: true,
+          directorIds: selectedRecipientIds,
+          baseUrl: baseUrlWithPath,
+          backendUrl: BASE_URL,
+          requests: emailRequests,
+        });
+      } else {
+        response = await post('/api/shopboard-requests/send-to-additional-directors', {
+          baseUrl: baseUrlWithPath,
+          backendUrl: BASE_URL,
+          requests: emailRequests,
+          additionalDirectorIds: selectedRecipientIds,
+        });
+      }
+
+      if (response.success) {
+        toast.success(
+          response.message ||
+            (recipientPickerMode === 'director'
+              ? `Director notification queued for ${recipientPickerRows.length} request(s).`
+              : `Additional director notification queued for ${recipientPickerRows.length} request(s).`),
+          {
+            position: 'top-right',
+            autoClose: 4000,
+            hideProgressBar: false,
+            closeOnClick: true,
+            pauseOnHover: true,
+            draggable: true,
+          }
+        );
+        setRecipientPickerOpen(false);
+        setRecipientPickerMode(null);
+        setRecipientPickerRows([]);
+        setSelectedRecipientIds([]);
+        setRecipientOptions([]);
+        setSelectedRequests([]);
+        loadRequests();
+      } else {
+        throw new Error(response.message || 'Failed to send notification');
+      }
+    } catch (error) {
+      toast.error(error.message || 'Failed to send notification', {
+        position: 'top-right',
+        autoClose: 8000,
+        hideProgressBar: false,
+        closeOnClick: true,
+        pauseOnHover: true,
+        draggable: true,
+      });
+    } finally {
+      setRecipientSendLoading(false);
+    }
+  }, [
+    recipientPickerMode,
+    recipientPickerRows,
+    selectedRecipientIds,
+    get,
+    post,
+    loadRequests,
+  ]);
 
   // Process payment (update status to payment_successful) - called from payment summary modal
-  const handleProcessPayment = React.useCallback(async () => {
+  const handleProcessPayment = React.useCallback(async (applySalesTax = false) => {
     if (!paymentSummaryData || !paymentSummaryData.requestIds || paymentSummaryData.requestIds.length === 0) {
       return;
     }
@@ -1452,7 +2139,8 @@ export default function AreaHeadRequests() {
       const paymentDate = new Date().toISOString();
       const response = await post('/api/shopboard-requests/batch-payment', {
         requestIds: paymentSummaryData.requestIds,
-        payment_date: paymentDate
+        payment_date: paymentDate,
+        applySalesTax: !!applySalesTax,
       });
       
       if (response.success) {
@@ -1504,27 +2192,15 @@ export default function AreaHeadRequests() {
         // Deselecting - always allow
         return prev.filter(id => id !== requestId);
       } else {
-        // Check if email has already been sent - prevent selection only for ceo_pending if is_email === true
-        if (request.status === 'ceo_pending' && request.is_email === true) {
-          toast.warning('Email has already been sent for this request. Cannot select again.', {
-            position: "top-right",
-            autoClose: 3000,
-            hideProgressBar: false,
-            closeOnClick: true,
-            pauseOnHover: true,
-            draggable: true,
-          });
-          return prev; // Don't add request with email already sent
-        }
-        
         // Selecting - check if this request is selectable based on user permissions
         let isSelectable = false;
         if (canManualApproval) {
-          // Users with manual_approval can select ceo_pending (if email not sent) and invoice_sent (always)
-          if (request.status === 'ceo_pending') {
-            isSelectable = request.is_email !== true;
-          } else if (request.status === 'invoice_sent') {
-            isSelectable = true; // invoice_sent can always be selected regardless of is_email
+          // manual_approval: any ceo_pending (is_email only blocks Send to CEO, not selection)
+          // or invoice_sent / invoice_approved / finance_rejected for Process Payment
+          if (isEmailApprovalPendingStatus(request.status)) {
+            isSelectable = true;
+          } else if (isBulkReleasePaymentStatus(request.status)) {
+            isSelectable = true;
           }
         }
         if (canPaymentRelease) {
@@ -1546,13 +2222,14 @@ export default function AreaHeadRequests() {
           const existingStatus = selectedRequests[0]?.status;
           
           // Define status groups based on permissions
-          const manualApprovalStatuses = ['ceo_pending', 'invoice_sent'];
+          const isManualApprovalWorkflowStatus = (status) =>
+            isEmailApprovalPendingStatus(status) || isBulkReleasePaymentStatus(status);
           const paymentReleaseStatus = SHOPBOARD_REQUEST_STATUS.SUBMITTED_FOR_PAYMENT;
           
           // Don't allow mixing manual approval statuses with payment release status
-          const existingIsManualApproval = manualApprovalStatuses.includes(existingStatus);
+          const existingIsManualApproval = isManualApprovalWorkflowStatus(existingStatus);
           const existingIsPaymentRelease = existingStatus === paymentReleaseStatus;
-          const newIsManualApproval = manualApprovalStatuses.includes(request.status);
+          const newIsManualApproval = isManualApprovalWorkflowStatus(request.status);
           const newIsPaymentRelease = request.status === paymentReleaseStatus;
           
           if ((existingIsManualApproval && newIsPaymentRelease) || 
@@ -1566,6 +2243,25 @@ export default function AreaHeadRequests() {
               draggable: true,
             });
             return prev; // Don't add the new selection
+          }
+
+          // Manual Survey cannot be mixed with non-Manual Survey requests
+          const existingHasSurvey = selectedRequests.some((r) => !!r.is_manual_survey);
+          const existingHasRegular = selectedRequests.some((r) => !r.is_manual_survey);
+          const newIsSurvey = !!request.is_manual_survey;
+          if ((existingHasSurvey && !newIsSurvey) || (existingHasRegular && newIsSurvey)) {
+            toast.warning(
+              'Cannot mix Manual Survey requests with other requests. Select only Manual Survey, or only regular requests.',
+              {
+                position: 'top-right',
+                autoClose: 5000,
+                hideProgressBar: false,
+                closeOnClick: true,
+                pauseOnHover: true,
+                draggable: true,
+              }
+            );
+            return prev;
           }
         }
         
@@ -1581,33 +2277,53 @@ export default function AreaHeadRequests() {
     }
     
     // Determine selectable rows based on user permissions
-    let selectableRequests = [];
+    let selectableRows = [];
     if (canManualApproval) {
-      // Users with manual_approval can select:
-      // - ceo_pending (only if email not sent, i.e., is_email !== true)
-      // - invoice_sent (always, regardless of is_email)
-      const ceoPendingRows = filteredRows
-        .filter(row => row.status === 'ceo_pending' && row.is_email !== true)
-        .map(row => row.id);
-      const invoiceSentRows = filteredRows
-        .filter(row => row.status === 'invoice_sent')
-        .map(row => row.id);
-      selectableRequests = [...selectableRequests, ...ceoPendingRows, ...invoiceSentRows];
+      // ceo_pending (all — is_email only affects Send to CEO button, not Manual Approval)
+      // invoice_sent / invoice_approved / finance_rejected for Process Payment
+      const ceoPendingRows = filteredRows.filter((row) => isEmailApprovalPendingStatus(row.status));
+      const releasePaymentRows = filteredRows.filter((row) => isBulkReleasePaymentStatus(row.status));
+      selectableRows = [...selectableRows, ...ceoPendingRows, ...releasePaymentRows];
     }
     if (canPaymentRelease) {
       // Users with payment_release can select Submitted for Payment
-      const paymentRows = filteredRows
-        .filter(row => row.status === SHOPBOARD_REQUEST_STATUS.SUBMITTED_FOR_PAYMENT)
-        .map(row => row.id);
-      selectableRequests = [...selectableRequests, ...paymentRows];
+      const paymentRows = filteredRows.filter(
+        (row) => row.status === SHOPBOARD_REQUEST_STATUS.SUBMITTED_FOR_PAYMENT
+      );
+      selectableRows = [...selectableRows, ...paymentRows];
     }
+
+    // Never mix Manual Survey with non-Manual Survey in select-all
+    const surveyRows = selectableRows.filter((r) => !!r.is_manual_survey);
+    const regularRows = selectableRows.filter((r) => !r.is_manual_survey);
+    let targetRows = selectableRows;
+    if (surveyRows.length > 0 && regularRows.length > 0) {
+      const selectedObjs = filteredRows.filter((row) => selectedRequests.includes(row.id));
+      const preferSurvey =
+        selectedObjs.length > 0
+          ? selectedObjs.some((r) => !!r.is_manual_survey)
+          : false;
+      targetRows = preferSurvey ? surveyRows : regularRows;
+      if (selectedRequests.length === 0) {
+        toast.info(
+          'Manual Survey and regular requests cannot be selected together. Selected regular requests only. Clear and re-select to choose Manual Survey.',
+          { position: 'top-right', autoClose: 5000 }
+        );
+      }
+    }
+
+    const selectableRequests = targetRows.map((row) => row.id);
     
-    if (selectedRequests.length === selectableRequests.length) {
+    if (
+      selectableRequests.length > 0 &&
+      selectedRequests.length === selectableRequests.length &&
+      selectableRequests.every((id) => selectedRequests.includes(id))
+    ) {
       setSelectedRequests([]);
     } else {
       setSelectedRequests(selectableRequests);
     }
-  }, [filteredRows, selectedRequests.length, canManualApproval, canPaymentRelease]);
+  }, [filteredRows, selectedRequests, canManualApproval, canPaymentRelease]);
 
   // Fetch comments for a specific request
   const fetchRequestComments = React.useCallback(async (requestId) => {
@@ -1699,6 +2415,40 @@ export default function AreaHeadRequests() {
       setLoadingMarketingComments(false);
     }
   }, [get]);
+
+  // Fetch RFQ comments (vendor + area head thread)
+  const fetchRfqComments = React.useCallback(async (requestId) => {
+    setLoadingRfqComments(true);
+    try {
+      const response = await get(`/api/comments/rfq/${requestId}`);
+      if (response.success && Array.isArray(response.data)) {
+        setRfqComments(response.data);
+      } else {
+        setRfqComments([]);
+      }
+    } catch (error) {
+      console.error('Error fetching RFQ comments:', error);
+      toast.error('Failed to load RFQ comments', {
+        position: 'top-right',
+        autoClose: 5000,
+        hideProgressBar: false,
+        closeOnClick: true,
+        pauseOnHover: true,
+        draggable: true,
+      });
+      setRfqComments([]);
+    } finally {
+      setLoadingRfqComments(false);
+    }
+  }, [get]);
+
+  const handleViewRfqComments = React.useCallback((requestData) => {
+    if (!canRead) return;
+
+    setRequestToAction(requestData);
+    setRfqCommentsDialogOpen(true);
+    fetchRfqComments(requestData.id);
+  }, [canRead, fetchRfqComments]);
 
   // Fetch history for a specific request
   const fetchRequestHistory = React.useCallback(async (requestId) => {
@@ -1800,6 +2550,39 @@ export default function AreaHeadRequests() {
     }
   };
 
+  const confirmApproveInvoice = async () => {
+    if (!requestToAction) return;
+    if (canManualApproval) return;
+
+    setIsLoading(true);
+    setInvoiceApproveDialogOpen(false);
+
+    try {
+      await post(`/api/shopboard-requests/${requestToAction.id}/approve-invoice`);
+      toast.success(`Invoice for request #${requestToAction.id} approved successfully!`, {
+        position: "top-right",
+        autoClose: 3000,
+        hideProgressBar: false,
+        closeOnClick: true,
+        pauseOnHover: true,
+        draggable: true,
+      });
+      loadRequests();
+    } catch (approveError) {
+      toast.error(`Failed to approve invoice: ${approveError.message}`, {
+        position: "top-right",
+        autoClose: 5000,
+        hideProgressBar: false,
+        closeOnClick: true,
+        pauseOnHover: true,
+        draggable: true,
+      });
+    } finally {
+      setIsLoading(false);
+      setRequestToAction(null);
+    }
+  };
+
   // Approve under_review by current user (Approvals permission)
   const confirmApprovalForUnderReview = async (reqRow) => {
     const target = reqRow || requestToAction;
@@ -1853,21 +2636,42 @@ export default function AreaHeadRequests() {
       });
       return;
     }
+
+    const showTwoRejectOptions = isTwoOptionRejectStatus(requestToAction.status);
+
+    let nextStatus = 'rejected';
+    if (showTwoRejectOptions && rejectMode === 'resubmit') {
+      // Same vendor can edit & send quotation again; Area Head cannot re-assign
+      nextStatus = SHOPBOARD_REQUEST_STATUS.VENDOR_REJECTED;
+    } else if (showTwoRejectOptions) {
+      // Complete reject → Area Head can assign another vendor
+      nextStatus = SHOPBOARD_REQUEST_STATUS.RFQ_REJECTED;
+    }
     
     setIsLoading(true);
     setRejectDialogOpen(false);
     
     try {
       const updateData = {
-        status: 'rejected',
+        status: nextStatus,
         updated_by: user.id,
         comment: rejectionComment.trim(),
         comment_type: 'rejection',
       };
 
-      const response = await patch(`/api/shopboard-requests/${requestToAction.id}`, updateData);
+      await patch(`/api/shopboard-requests/${requestToAction.id}`, updateData);
 
-      toast.success(`Request #${requestToAction.id} rejected successfully!`, {
+      const fromEmailRoleReject = isEmailRoleRejectedStatus(requestToAction.status);
+      const successMsg =
+        nextStatus === SHOPBOARD_REQUEST_STATUS.VENDOR_REJECTED
+          ? fromEmailRoleReject
+            ? `Request #${requestToAction.id} forwarded to vendor — they may edit and resubmit.`
+            : `Request #${requestToAction.id} rejected — vendor may resubmit.`
+          : nextStatus === SHOPBOARD_REQUEST_STATUS.RFQ_REJECTED
+            ? `Request #${requestToAction.id} rejected — you can assign another vendor.`
+            : `Request #${requestToAction.id} rejected successfully!`;
+
+      toast.success(successMsg, {
         position: "top-right",
         autoClose: 3000,
         hideProgressBar: false,
@@ -1889,7 +2693,8 @@ export default function AreaHeadRequests() {
     } finally {
       setIsLoading(false);
       setRequestToAction(null);
-      setRejectionComment(''); // Clear comment after rejection
+      setRejectionComment('');
+      setRejectMode('complete');
     }
   };
 
@@ -1902,9 +2707,11 @@ export default function AreaHeadRequests() {
     
     try {
       const updateData = {
-        vendor_id: selectedVendor.id, // This is now the SAP CardCode
+        // Persist as vendor_code (users.id as string). Keep vendor_id for backward compat on backend normalize.
+        vendor_id: selectedVendor.id,
+        vendor_code: String(selectedVendor.id),
         status: 'Rfq',
-        assigned_vm: 1,
+        assigned_vm: true,
         updated_by: user.id
       };
 
@@ -2106,10 +2913,16 @@ export default function AreaHeadRequests() {
     setRequestToAction(null);
   };
 
+  const cancelInvoiceApprove = () => {
+    setInvoiceApproveDialogOpen(false);
+    setRequestToAction(null);
+  };
+
   const cancelReject = () => {
     setRejectDialogOpen(false);
     setRequestToAction(null);
-    setRejectionComment(''); // Clear comment when canceling
+    setRejectionComment('');
+    setRejectMode('complete');
   };
 
   const cancelAssign = () => {
@@ -2375,6 +3188,12 @@ export default function AreaHeadRequests() {
     setMarketingComments([]);
   };
 
+  const cancelRfqComments = () => {
+    setRfqCommentsDialogOpen(false);
+    setRequestToAction(null);
+    setRfqComments([]);
+  };
+
   // Edit form handlers
   const handleEditFormChange = (field, value) => {
     setEditFormData(prev => ({
@@ -2436,6 +3255,29 @@ export default function AreaHeadRequests() {
               }
             }
           }
+
+          // Guard against DECIMAL(10, 2) overflow in the DB. Every numeric
+          // column on shopboard_request_items caps at 99,999,999.99, so we
+          // check each input and the computed line total before submit.
+          const widthNum = parseFloat(item.width);
+          const heightNum = parseFloat(item.height);
+          const priceNum = parseFloat(item.price);
+          const pricePerSqftNum = parseFloat(item.price_per_sqft);
+
+          if (Number.isFinite(widthNum) && widthNum > DECIMAL_10_2_MAX) {
+            validationErrors.push(`Item ${index + 1}: Width is too large (max ${formatNumber(DECIMAL_10_2_MAX)})`);
+          }
+          if (Number.isFinite(heightNum) && heightNum > DECIMAL_10_2_MAX) {
+            validationErrors.push(`Item ${index + 1}: Height is too large (max ${formatNumber(DECIMAL_10_2_MAX)})`);
+          }
+          if (Number.isFinite(pricePerSqftNum) && pricePerSqftNum > DECIMAL_10_2_MAX) {
+            validationErrors.push(`Item ${index + 1}: Price per sqft is too large (max ${formatNumber(DECIMAL_10_2_MAX)})`);
+          }
+          if (Number.isFinite(priceNum) && priceNum > DECIMAL_10_2_MAX) {
+            validationErrors.push(
+              `Item ${index + 1}: Total price (₨${formatNumber(priceNum)}) exceeds the maximum allowed (₨${formatNumber(DECIMAL_10_2_MAX)}). Please reduce width, height, or price per sqft.`
+            );
+          }
         }
       });
     }
@@ -2494,8 +3336,18 @@ export default function AreaHeadRequests() {
         }
       }
 
-      // Send existing files that weren't deleted (compact: fileName + mimeType only to avoid huge payload)
-      const compactExisting = (arr) => arr.map(f => typeof f === 'object' && f && (f.url != null || f.fileName != null) ? { fileName: f.fileName || 'file', mimeType: f.mimeType } : f);
+      // Send existing files that weren't deleted (id + fileName; omit base64 to keep payload small)
+      const compactExisting = (arr) =>
+        (arr || []).map((f) => {
+          if (typeof f === 'object' && f) {
+            return {
+              id: f.id != null ? f.id : undefined,
+              fileName: f.fileName || f.file_name || 'file',
+              mimeType: f.mimeType || f.mime_type,
+            };
+          }
+          return f;
+        });
       formData.append('existing_site_photos', JSON.stringify(compactExisting(existingSitePhotos)));
       formData.append('existing_old_board_photos', JSON.stringify(compactExisting(existingOldBoardPhotos)));
 
@@ -3399,8 +4251,14 @@ export default function AreaHeadRequests() {
                 const statusMap = {
                     'pending': 'Pending',
                     'ceo_pending': 'CEO Pending',
+                    'ceo_sent': 'CEO Sent',
+                    'director_sent': 'Director Sent',
+                    'additional_director_sent': 'Additional Director Sent',
                     'approved': 'Approved',
                     'rejected': 'Rejected',
+                    'ceo_rejected': 'CEO Rejected',
+                    'director_rejected': 'Director Rejected',
+                    'additional_director_rejected': 'Additional Director Rejected',
                     'completed': 'Completed',
                     'in_progress': 'In Progress'
                 };
@@ -3649,16 +4507,6 @@ export default function AreaHeadRequests() {
           if (!value) return 'Old';
           return value === 'new' ? 'New' : 'Old';
         },
-      },
-      {
-        name: 'survey_form_attachments',
-        label: 'Survey Form Attachments',
-        type: 'text',
-        readOnly: true,
-        valueFormatter: (value) => {
-          if (!value || !Array.isArray(value) || value.length === 0) return 'No attachments';
-          return `${value.length} file(s) attached`;
-        },
       }
     );
     
@@ -3686,16 +4534,11 @@ export default function AreaHeadRequests() {
             // Determine selectable rows based on user permissions
             let selectableRows = [];
             if (canManualApproval) {
-              // Users with manual_approval can select:
-              // - ceo_pending (only if email not sent, i.e., is_email !== true)
-              // - invoice_sent (always, regardless of is_email)
-              const ceoPendingRows = filteredRows.filter(row => 
-                row.status === 'ceo_pending' && row.is_email !== true
+              const ceoPendingRows = filteredRows.filter(row => isEmailApprovalPendingStatus(row.status));
+              const releasePaymentRows = filteredRows.filter(row =>
+                isBulkReleasePaymentStatus(row.status)
               );
-              const invoiceSentRows = filteredRows.filter(row => 
-                row.status === 'invoice_sent'
-              );
-              selectableRows = [...ceoPendingRows, ...invoiceSentRows];
+              selectableRows = [...ceoPendingRows, ...releasePaymentRows];
             }
             if (canPaymentRelease) {
               // Users with payment_release can select Submitted for Payment
@@ -3718,13 +4561,10 @@ export default function AreaHeadRequests() {
             // Determine if row is selectable based on user permissions
             let isSelectable = false;
             if (canManualApproval) {
-              // Users with manual_approval can select:
-              // - ceo_pending (only if email not sent, i.e., is_email !== true)
-              // - invoice_sent (always, regardless of is_email)
-              if (params.row.status === 'ceo_pending') {
-                isSelectable = params.row.is_email !== true;
-              } else if (params.row.status === 'invoice_sent') {
-                isSelectable = true; // invoice_sent can always be selected
+              if (isEmailApprovalPendingStatus(params.row.status)) {
+                isSelectable = true;
+              } else if (isBulkReleasePaymentStatus(params.row.status)) {
+                isSelectable = true;
               }
             }
             if (canPaymentRelease) {
@@ -3770,10 +4610,13 @@ export default function AreaHeadRequests() {
         headerAlign: 'left',
         renderCell: (params) => {
           const dealer = params.row.dealer;
+          const surveyTitle = params.row.is_manual_survey
+            ? `${params.row.dealer_code_temp || dealer?.name || 'Untitled'} (manual survey)`
+            : null;
           return (
             <Box sx={{ display: 'flex', alignItems: 'center', height: '100%' }}>
               <Typography variant="body2">
-                {dealer ? dealer.name : 'N/A'}
+                {surveyTitle || (dealer ? dealer.name : 'N/A')}
               </Typography>
             </Box>
           );
@@ -3790,7 +4633,9 @@ export default function AreaHeadRequests() {
           return (
             <Box sx={{ display: 'flex', alignItems: 'center', height: '100%' }}>
               <Typography variant="body2">
-                {dealer ? dealer.code : 'N/A'}
+                {params.row.is_manual_survey
+                  ? (params.row.region || 'Manual Survey')
+                  : (dealer ? dealer.code : 'N/A')}
               </Typography>
             </Box>
           );
@@ -3821,11 +4666,10 @@ export default function AreaHeadRequests() {
         align: 'left',
         headerAlign: 'left',
         renderCell: (params) => {
-          const creator = params.row.creator;
           return (
             <Box sx={{ display: 'flex', alignItems: 'center', height: '100%' }}>
               <Typography variant="body2">
-                {creator?.username || 'N/A'}
+                {getShopboardCreatedByDisplay(params.row)}
               </Typography>
             </Box>
           );
@@ -3928,6 +4772,9 @@ export default function AreaHeadRequests() {
           if (status === SHOPBOARD_REQUEST_STATUS.INVOICE_SENT) {
             displayStatus = 'Invoice Received';
           }
+          if (status === SHOPBOARD_REQUEST_STATUS.INVOICE_APPROVED) {
+            displayStatus = 'Executive verified';
+          }
           
           const statusColor = getStatusColorHelper(status);
           
@@ -3996,16 +4843,17 @@ export default function AreaHeadRequests() {
           const row = params.row;
           const isNotDecided = row.status === 'not decided' || row.status === 'rfq not accepted' || row.status === null || row.status === undefined || row.status === '';
           const isProcessing = row.status === 'processing';
+          const isRfqRejected = row.status === 'rfq_rejected' || row.status === SHOPBOARD_REQUEST_STATUS.RFQ_REJECTED;
           const isReviewRequested = row.status === 'review requested';
           const isRfqStatus = row.status === 'Rfq';
           const isRfqNotAccepted = row.status === 'rfq not accepted';
           const isQuotationReceived = row.status === 'quotation sent';
           const isInvoiceSent = row.status === 'invoice_sent';
           const isUnderReview = row.status === 'under_review';
-          const isCeoPending = row.status === 'ceo_pending';
           const isRejectableByUpdate = row.status === 'not decided' || row.status === 'Rfq' || row.status === 'quotation sent';
-          const isRejectableByManualApproval = row.status === 'under_review' || row.status === 'ceo_pending';
-          const isRejectableStatus = isRejectableByUpdate || isRejectableByManualApproval;
+          const isRejectableByManualApproval = row.status === 'under_review' || isEmailApprovalPendingStatus(row.status);
+          const isEmailRoleRejected = isEmailRoleRejectedStatus(row.status);
+          const isRejectableStatus = isRejectableByUpdate || isRejectableByManualApproval || isEmailRoleRejected;
           
           const actions = [];
           
@@ -4036,6 +4884,24 @@ export default function AreaHeadRequests() {
               />
             );
           }
+
+          // Show Approve Invoice for invoice_sent (Invoice Received)
+          // Hidden for users with manual_approval permission
+          if (isInvoiceSent && canRead && !canManualApproval) {
+            actions.push(
+              <GridActionsCellItem
+                key="approveInvoice"
+                icon={
+                  <Tooltip title="Approve Invoice">
+                    <ApproveIcon sx={{ color: '#2e7d32' }} />
+                  </Tooltip>
+                }
+                label="Approve Invoice"
+                onClick={() => handleApproveInvoice(row)}
+                color="success"
+              />
+            );
+          }
           
           // Show combined view for users with read_approved_request permission
           if (hasReadApprovedRequestPermission && row.status === 'Submitted for Payment') {
@@ -4055,8 +4921,15 @@ export default function AreaHeadRequests() {
             ? row.activeApprovals.some(ap => String(ap.user_id) === String(user?.id))
             : false;
 
-          // Show edit action for quotation sent OR (under_review and user is an active approver)
-          if (canUpdate && (row.status === 'quotation sent' || (row.status === 'under_review' && isUserInActiveApprovals))) {
+          // Show edit action for:
+          // - quotation sent, or under_review when the user is an active approver (update permission)
+          // - invoice_sent / invoice_approved for users with manual_approval
+          const canEditByUpdate =
+            canUpdate &&
+            (row.status === 'quotation sent' || (row.status === 'under_review' && isUserInActiveApprovals));
+          const canEditByManualApproval =
+            canManualApproval && (isInvoiceReleaseStatus(row.status) || row.status === SHOPBOARD_REQUEST_STATUS.FINANCE_REJECTED);
+          if (canEditByUpdate || canEditByManualApproval) {
             actions.push(
               <GridActionsCellItem
                 key="edit"
@@ -4082,8 +4955,13 @@ export default function AreaHeadRequests() {
           
           // Show reject action:
           // - 'not decided', 'Rfq', 'quotation sent' → update permission only
-          // - 'under_review', 'ceo_pending' → update + manual_approval permission
-          if ((isRejectableByUpdate && canReject) || (isRejectableByManualApproval && canReject && canManualApproval)) {
+          // - 'under_review', ceo pending/sent → update + manual_approval
+          // - ceo/director/additional_director rejected → manual_approval only (two-option modal)
+          if (
+            (isRejectableByUpdate && canReject) ||
+            (isRejectableByManualApproval && canReject && canManualApproval) ||
+            (isEmailRoleRejected && canManualApproval)
+          ) {
             actions.push(
               <GridActionsCellItem
                 key="reject"
@@ -4099,17 +4977,25 @@ export default function AreaHeadRequests() {
             );
           }
 
-          // Show view rejection comments icon when request is rejected
-          if (row.status === 'rejected' && canRead) {
+          // Show view rejection / finance rejection comments
+          if (
+            (row.status === 'rejected' ||
+              isEmailRoleRejectedStatus(row.status) ||
+              row.status === 'rfq_rejected' ||
+              row.status === 'vendor_rejected' ||
+              row.status === SHOPBOARD_REQUEST_STATUS.VENDOR_REJECTED ||
+              row.status === SHOPBOARD_REQUEST_STATUS.FINANCE_REJECTED) &&
+            canRead
+          ) {
             actions.push(
               <GridActionsCellItem
                 key="viewRejectionComments"
                 icon={
-                  <Tooltip title="View Rejection Comments">
+                  <Tooltip title={row.status === SHOPBOARD_REQUEST_STATUS.FINANCE_REJECTED ? 'View Finance Rejection Comments' : 'View Rejection Comments'}>
                     <CommentIcon sx={{ color: '#d32f2f' }} />
                   </Tooltip>
                 }
-                label="View Rejection Comments"
+                label={row.status === SHOPBOARD_REQUEST_STATUS.FINANCE_REJECTED ? 'View Finance Comments' : 'View Rejection Comments'}
                 onClick={() => handleViewRejectionComments(row)}
                 color="error"
               />
@@ -4143,8 +5029,8 @@ export default function AreaHeadRequests() {
           //   }
           // }
           
-          // Show assign for both processing and not decided requests
-          if ((isProcessing || isNotDecided) && canAssign) {
+          // Show assign for processing, not decided, and RFQ-rejected (re-assign vendor)
+          if ((isProcessing || isNotDecided || isRfqRejected) && canAssign) {
             actions.push(
               <GridActionsCellItem
                 key="assign"
@@ -4169,6 +5055,19 @@ export default function AreaHeadRequests() {
           //   );
           // }
           
+          // Show RFQ vendor comments for requests in RFQ status
+          if (isRfqStatus && canRead) {
+            actions.push(
+              <GridActionsCellItem
+                key="viewRfqComments"
+                icon={<Tooltip title="View RFQ Comments"><CommentIcon /></Tooltip>}
+                label="View RFQ Comments"
+                onClick={() => handleViewRfqComments(row)}
+                color="info"
+              />
+            );
+          }
+
           // Show view comments for rfq not accepted status
           if (isRfqNotAccepted && canRead) {
             actions.push(
@@ -4195,8 +5094,11 @@ export default function AreaHeadRequests() {
             );
           }
 
-          // Show Reject Invoice for invoice_sent when user has approvals permission
-          if (isInvoiceSent && canApprovalAction) {
+          // Show Reject Invoice for Invoice Received, Executive verified, and Finance Rejected (manual_approval only for finance rejected)
+          const canShowRejectInvoice =
+            (isInvoiceReleaseStatus(row.status) && (canApprovalAction || canManualApproval)) ||
+            (row.status === SHOPBOARD_REQUEST_STATUS.FINANCE_REJECTED && canManualApproval);
+          if (canShowRejectInvoice) {
             actions.push(
               <GridActionsCellItem
                 key="rejectInvoice"
@@ -4215,11 +5117,11 @@ export default function AreaHeadRequests() {
           // Show combined view & send messages for requests with add_comment permission
           // Exclude statuses: not decided, Rfq, quotation sent, under_review, and null/undefined/empty
           if (canAddComment) {
-            const excludedStatuses = ['not decided', 'Rfq', 'quotation sent', 'under_review', 'rejected', 'manual_approval', 'ceo_pending','invoice_sent',  'invoice rejected'];
+            const excludedStatuses = ['not decided', 'Rfq', 'quotation sent', 'under_review', 'rejected', 'ceo_rejected', 'director_rejected', 'additional_director_rejected', 'manual_approval', 'ceo_pending', 'ceo_sent', 'director_sent', 'additional_director_sent', 'invoice_sent', 'invoice rejected'];
             const status = row.status;
             const isExcludedStatus = !status || excludedStatuses.includes(status);
             
-            if (!isExcludedStatus) {
+            if (!isExcludedStatus || status === SHOPBOARD_REQUEST_STATUS.FINANCE_REJECTED) {
               // Show badge if there are unread comments
               const unreadCount = row.unread_comment_count || 0;
               const hasUnread = row.has_unread_comments || false;
@@ -4307,7 +5209,7 @@ export default function AreaHeadRequests() {
           }
 
           // Show print button for ceo_pending status with print permission
-          if (row.status === 'ceo_pending' && canPrint) {
+          if (isEmailApprovalPendingStatus(row.status) && canPrint) {
             actions.push(
               <GridActionsCellItem
                 key="print"
@@ -4320,7 +5222,7 @@ export default function AreaHeadRequests() {
           }
 
           // Show manual approval button for ceo_pending status with manual_approval permission
-          if (row.status === 'ceo_pending' && canManualApproval) {
+          if (isEmailApprovalPendingStatus(row.status) && canManualApproval) {
             actions.push(
               <GridActionsCellItem
                 key="manualApproval"
@@ -4394,7 +5296,45 @@ export default function AreaHeadRequests() {
 
     return baseColumns;
     },
-    [canApprove, canReject, canAssign, canUpdate, canRead, canAddComment, canPrint, canManualApproval, canPaymentRelease, showSelectionColumn, selectedRequests, filteredRows, handleView, handleViewDetails, handleEdit, handleApprove, handleReject, handleAssign, handleReviewAgain, handleViewComments, handleViewRejectionComments, handleSendToCEO, handleViewHistory, handleAddComment, handleViewMarketingComments, handleViewAndSendMessages, handlePrint, handleManualApproval, handleViewManualApproval, handleViewInvoice, handleViewOldPurchases, handleSelectAll, handleSelectRequest, handleBulkReleasePayment, getVendorName],
+    [
+      canApprove,
+      canReject,
+      canAssign,
+      canUpdate,
+      canRead,
+      canAddComment,
+      canPrint,
+      canManualApproval,
+      canApprovalAction,
+      canPaymentRelease,
+      showSelectionColumn,
+      selectedRequests,
+      filteredRows,
+      handleView,
+      handleViewDetails,
+      handleEdit,
+      handleApprove,
+      handleApproveInvoice,
+      handleReject,
+      handleAssign,
+      handleReviewAgain,
+      handleViewComments,
+      handleViewRejectionComments,
+      handleSendToCEO,
+      handleViewHistory,
+      handleAddComment,
+      handleViewMarketingComments,
+      handleViewRfqComments,
+      handleViewAndSendMessages,
+      handlePrint,
+      handleManualApproval,
+      handleViewManualApproval,
+      handleViewInvoice,
+      handleViewOldPurchases,
+      handleSelectAll,
+      handleSelectRequest,
+      getVendorName,
+    ],
   );
 
   const pageTitle = 'Area Head Requests';
@@ -4456,12 +5396,19 @@ export default function AreaHeadRequests() {
           {/* Determine button states based on selected request statuses */}
           {(() => {
             const selectedRequestObjects = filteredRows.filter(row => selectedRequests.includes(row.id));
-            const hasCeoPending = selectedRequestObjects.some(req => req.status === 'ceo_pending');
-            const hasInvoiceSent = selectedRequestObjects.some(req => req.status === 'invoice_sent');
+            const hasCeoPending = selectedRequestObjects.some(req => isEmailApprovalPendingStatus(req.status));
+            const hasReleasePaymentEligible = selectedRequestObjects.some(req => isBulkReleasePaymentStatus(req.status));
             const hasSubmittedForPayment = selectedRequestObjects.some(req => req.status === SHOPBOARD_REQUEST_STATUS.SUBMITTED_FOR_PAYMENT);
-            const hasMixedSelection = (hasCeoPending && hasInvoiceSent) || 
+            const hasMixedSelection = (hasCeoPending && hasReleasePaymentEligible) || 
                                      (hasCeoPending && hasSubmittedForPayment) || 
-                                     (hasInvoiceSent && hasSubmittedForPayment);
+                                     (hasReleasePaymentEligible && hasSubmittedForPayment);
+            const hasEmailAlreadySent = selectedRequestObjects.some((req) => req.is_email === true);
+            const hasDirectorEmailAlreadySent = selectedRequestObjects.some(
+              (req) => req.is_director_email_sent === true
+            );
+            const hasAdditionalDirectorEmailAlreadySent = selectedRequestObjects.some(
+              (req) => req.is_additional_director_email_sent === true
+            );
             
             return (
               <>
@@ -4470,7 +5417,7 @@ export default function AreaHeadRequests() {
                     variant="contained"
                     color="primary"
                     onClick={handleBulkSendToCEO}
-                    disabled={hasMixedSelection || hasInvoiceSent || hasSubmittedForPayment || selectedRequestObjects.some(req => req.is_email === true)}
+                    disabled={hasMixedSelection || hasReleasePaymentEligible || hasSubmittedForPayment || hasEmailAlreadySent}
                     sx={{ fontWeight: 'bold', textTransform: 'none' }}
                   >
                     Send to CEO for Approval
@@ -4479,20 +5426,65 @@ export default function AreaHeadRequests() {
                 {canManualApproval && (
                   <Button
                     variant="contained"
-                    color="success"
-                    onClick={handleBulkReleasePayment}
-                    disabled={hasMixedSelection || hasCeoPending || hasSubmittedForPayment || isLoading || selectedRequestObjects.filter(req => req.status === 'invoice_sent').length === 0}
+                    color="secondary"
+                    onClick={handleBulkSendToDirectors}
+                    disabled={
+                      hasMixedSelection ||
+                      hasReleasePaymentEligible ||
+                      hasSubmittedForPayment ||
+                      hasDirectorEmailAlreadySent ||
+                      selectedRequestObjects.length === 0 ||
+                      selectedRequestObjects.some((req) => !isEmailApprovalPendingStatus(req.status))
+                    }
+                    startIcon={<SendToDirectorsIcon />}
                     sx={{ fontWeight: 'bold', textTransform: 'none' }}
                   >
-                    {isLoading ? 'Processing...' : 'Release Payment'}
+                    Send to Directors
                   </Button>
                 )}
-                {canPaymentRelease && (
+                {canManualApproval && (
+                  <Button
+                    variant="contained"
+                    color="info"
+                    onClick={handleBulkSendToAdditionalDirectors}
+                    disabled={
+                      hasMixedSelection ||
+                      hasReleasePaymentEligible ||
+                      hasSubmittedForPayment ||
+                      hasAdditionalDirectorEmailAlreadySent ||
+                      selectedRequestObjects.length === 0 ||
+                      selectedRequestObjects.some((req) => !isEmailApprovalPendingStatus(req.status))
+                    }
+                    startIcon={<SendToAdditionalDirectorsIcon />}
+                    sx={{ fontWeight: 'bold', textTransform: 'none' }}
+                  >
+                    Send to Additional Director
+                  </Button>
+                )}
+                {canManualApproval && (
+                  <Button
+                    variant="contained"
+                    color="warning"
+                    onClick={handleOpenBulkManualApproval}
+                    disabled={
+                      hasMixedSelection ||
+                      hasReleasePaymentEligible ||
+                      hasSubmittedForPayment ||
+                      selectedRequestObjects.length === 0 ||
+                      selectedRequestObjects.some((req) => !isEmailApprovalPendingStatus(req.status))
+                    }
+                    startIcon={<ManualApprovalIcon />}
+                    sx={{ fontWeight: 'bold', textTransform: 'none' }}
+                  >
+                    Manual Approval
+                  </Button>
+                )}
+                {(canPaymentRelease || canManualApproval) && (
                   <Button
                     variant="contained"
                     color="success"
                     onClick={handleOpenPaymentSummary}
-                    disabled={hasMixedSelection || hasCeoPending || hasInvoiceSent || isLoading || selectedRequestObjects.filter(req => req.status === SHOPBOARD_REQUEST_STATUS.SUBMITTED_FOR_PAYMENT).length === 0}
+                    disabled={hasMixedSelection || hasCeoPending || isLoading || selectedRequestObjects.filter(req => isProcessPaymentStatus(req.status)).length === 0}
                     sx={{ fontWeight: 'bold', textTransform: 'none' }}
                     startIcon={<PaymentIcon />}
                   >
@@ -4599,7 +5591,10 @@ export default function AreaHeadRequests() {
         open={modalOpen}
         onClose={() => setModalOpen(false)}
         mode="view"
-        title="Request Details"
+        title={
+          selectedRequest?.is_manual_survey ? 'Request Details — Manual Survey' : 'Request Details'
+        }
+        headerContent={<ManualSurveyHighlight request={selectedRequest} />}
         initialData={(() => {
           const data = selectedRequest || {};
           // Check if there's a parent dealer and add parent fields to initialData
@@ -4623,32 +5618,142 @@ export default function AreaHeadRequests() {
         loading={false}
         hideSubmitButton={true}
         customContent={
-          selectedRequest?.survey_form_attachments && 
-          Array.isArray(selectedRequest.survey_form_attachments) && 
-          selectedRequest.survey_form_attachments.length > 0 ? (
-            <Box sx={{ mt: 2 }}>
-              <Typography variant="h6" sx={{ mb: 2, fontWeight: 'bold', color: '#1976d2' }}>
-                Survey Form Attachments
-              </Typography>
-              <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
-                {selectedRequest.survey_form_attachments.map((file, index) => {
-                  const { url, fileName } = getFileUrlAndName(file, index, `Survey Form ${index + 1}`);
-                  const fileUrl = url.startsWith('data:') || url.startsWith('http') ? url : (url.startsWith('/') ? `${BASE_URL}${url}` : `${BASE_URL}/uploads/survey_forms/${url}`);
-                  return (
-                    <Chip
-                      key={index}
-                      label={fileName}
-                      size="small"
-                      color="primary"
-                      variant="outlined"
-                      onClick={() => openFileInNewTab(fileUrl)}
-                      sx={{ cursor: 'pointer', '&:hover': { backgroundColor: '#e3f2fd' } }}
-                    />
-                  );
-                })}
+          (() => {
+            const hasSurveyItems =
+              Array.isArray(selectedRequest?.surveyRequestItems) &&
+              selectedRequest.surveyRequestItems.length > 0;
+            const hasSurveyComments =
+              Array.isArray(selectedRequest?.surveyComments) &&
+              selectedRequest.surveyComments.length > 0;
+            const hasSurveyAttachments =
+              Array.isArray(selectedRequest?.survey_form_attachments) &&
+              selectedRequest.survey_form_attachments.length > 0;
+            const hasSitePhotos =
+              Array.isArray(selectedRequest?.site_photo_attachement) &&
+              selectedRequest.site_photo_attachement.length > 0;
+            const hasOldBoardPhotos =
+              Array.isArray(selectedRequest?.old_board_photo_attachment) &&
+              selectedRequest.old_board_photo_attachment.length > 0;
+
+            if (
+              !hasSurveyItems &&
+              !hasSurveyComments &&
+              !hasSurveyAttachments &&
+              !hasSitePhotos &&
+              !hasOldBoardPhotos
+            ) {
+              return null;
+            }
+
+            return (
+              <Box sx={{ mt: 2, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                {(hasSurveyItems || hasSurveyComments) && (
+                  <Box>
+                    <Typography variant="h6" sx={{ mb: 2, fontWeight: 'bold', color: '#1976d2' }}>
+                      Survey Details
+                    </Typography>
+
+                    {hasSurveyItems && (
+                      <Box sx={{ mb: hasSurveyComments ? 2 : 0 }}>
+                        <Typography variant="subtitle2" sx={{ fontWeight: 'bold', color: '#666', mb: 1 }}>
+                          Suggested Request Items
+                        </Typography>
+                        <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
+                          {selectedRequest.surveyRequestItems.map((item) => (
+                            <Chip
+                              key={item.id}
+                              label={item.requestType?.name || `Request Type #${item.request_item_id}`}
+                              size="small"
+                              color="primary"
+                              variant="outlined"
+                            />
+                          ))}
+                        </Box>
+                      </Box>
+                    )}
+
+                    {hasSurveyComments && (
+                      <Box>
+                        <Typography variant="subtitle2" sx={{ fontWeight: 'bold', color: '#666', mb: 1 }}>
+                          Survey Comments
+                        </Typography>
+                        <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+                          {selectedRequest.surveyComments.map((surveyComment) => (
+                            <Box
+                              key={surveyComment.id}
+                              sx={{
+                                p: 1.5,
+                                backgroundColor: '#f8f9fa',
+                                borderRadius: 1,
+                                border: '1px solid #e0e0e0',
+                              }}
+                            >
+                              <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}>
+                                {surveyComment.comment}
+                              </Typography>
+                            </Box>
+                          ))}
+                        </Box>
+                      </Box>
+                    )}
+                  </Box>
+                )}
+
+                {(hasSitePhotos || hasOldBoardPhotos || hasSurveyAttachments) && (
+                  <Box>
+                    <Typography variant="h6" sx={{ mb: 2, fontWeight: 'bold', color: '#1976d2' }}>
+                      Attachments
+                    </Typography>
+
+                    {hasSitePhotos && (
+                      <Box sx={{ mb: 2 }}>
+                        <Typography variant="subtitle2" sx={{ fontWeight: 'bold', color: '#666', mb: 1 }}>
+                          Site Photos
+                        </Typography>
+                        <AttachmentFilesDisplay
+                          files={selectedRequest.site_photo_attachement}
+                          uploadFolder="site_photos"
+                          fallbackLabel="Site Photo"
+                          chipColor="primary"
+                          emptyText="No site photos uploaded"
+                        />
+                      </Box>
+                    )}
+
+                    {hasOldBoardPhotos && (
+                      <Box sx={{ mb: 2 }}>
+                        <Typography variant="subtitle2" sx={{ fontWeight: 'bold', color: '#666', mb: 1 }}>
+                          Old Board Photos
+                        </Typography>
+                        <AttachmentFilesDisplay
+                          files={selectedRequest.old_board_photo_attachment}
+                          uploadFolder="old_board_photos"
+                          fallbackLabel="Old Board Photo"
+                          chipColor="secondary"
+                          emptyText="No old board photos uploaded"
+                        />
+                      </Box>
+                    )}
+
+                    {hasSurveyAttachments && (
+                      <Box>
+                        <Typography variant="subtitle2" sx={{ fontWeight: 'bold', color: '#666', mb: 1 }}>
+                          Survey Form Attachments
+                        </Typography>
+                        <AttachmentFilesDisplay
+                          files={selectedRequest.survey_form_attachments}
+                          uploadFolder="survey_forms"
+                          fallbackLabel="Survey Form"
+                          chipColor="success"
+                          emptyText="No survey forms uploaded"
+                        />
+                      </Box>
+                    )}
+                  </Box>
+                )}
               </Box>
-            </Box>
-          ) : null
+            );
+          })()
         }
       />
 
@@ -4708,6 +5813,62 @@ export default function AreaHeadRequests() {
         </DialogActions>
       </Dialog>
 
+      {/* Approve Invoice Confirmation Dialog (invoice_sent -> invoice_approved) */}
+      <Dialog
+        open={invoiceApproveDialogOpen}
+        onClose={cancelInvoiceApprove}
+        aria-labelledby="approve-invoice-dialog-title"
+        PaperProps={{
+          sx: {
+            backgroundColor: '#ffffff',
+            minWidth: '400px',
+          }
+        }}
+      >
+        <DialogTitle
+          id="approve-invoice-dialog-title"
+          sx={{
+            color: 'success.main',
+            fontWeight: 'bold',
+          }}
+        >
+          Confirm Invoice Approval
+        </DialogTitle>
+        <DialogContent>
+          <Typography sx={{ color: '#333', mb: 2 }}>
+            Are you sure you want to approve the invoice for request <strong>#{requestToAction?.id}</strong>?
+          </Typography>
+          <Typography variant="body2" sx={{ color: '#666' }}>
+            This will change the status from Invoice Received to Executive verified.
+          </Typography>
+        </DialogContent>
+        <DialogActions sx={{ p: 2, gap: 1 }}>
+          <Button
+            onClick={cancelInvoiceApprove}
+            variant="outlined"
+            sx={{
+              color: '#666',
+              borderColor: '#ddd',
+              '&:hover': {
+                borderColor: '#999',
+                backgroundColor: '#f5f5f5',
+              }
+            }}
+            disabled={isLoading}
+          >
+            Cancel
+          </Button>
+          <Button
+            onClick={confirmApproveInvoice}
+            variant="contained"
+            color="success"
+            disabled={isLoading}
+          >
+            {isLoading ? 'Approving...' : 'Approve'}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
       {/* Reject Confirmation Dialog */}
       <Dialog
         open={rejectDialogOpen}
@@ -4716,7 +5877,7 @@ export default function AreaHeadRequests() {
         PaperProps={{
           sx: {
             backgroundColor: '#ffffff',
-            minWidth: '400px',
+            minWidth: '440px',
           }
         }}
       >
@@ -4731,11 +5892,59 @@ export default function AreaHeadRequests() {
         </DialogTitle>
         <DialogContent>
           <Typography sx={{ color: '#333', mb: 2 }}>
-            Are you sure you want to reject request <strong>#{requestToAction?.id}</strong>?
+            Reject request <strong>#{requestToAction?.id}</strong>
           </Typography>
-          <Typography variant="body2" sx={{ color: '#666', mb: 2 }}>
-            This action will permanently reject this request.
-          </Typography>
+
+          {isTwoOptionRejectStatus(requestToAction?.status) && (
+            <FormControl component="fieldset" sx={{ mb: 2, width: '100%' }}>
+              <FormLabel component="legend" sx={{ color: '#333', mb: 1, fontWeight: 600 }}>
+                Choose rejection type
+              </FormLabel>
+              <RadioGroup
+                value={rejectMode}
+                onChange={(e) => setRejectMode(e.target.value)}
+              >
+                <FormControlLabel
+                  value="complete"
+                  control={<Radio color="error" />}
+                  label={
+                    <Box>
+                      <Typography variant="body1" sx={{ fontWeight: 500 }}>
+                        {isEmailRoleRejectedStatus(requestToAction?.status)
+                          ? 'Reject'
+                          : 'Reject complete request'}
+                      </Typography>
+                      <Typography variant="body2" sx={{ color: '#666' }}>
+                        {isEmailRoleRejectedStatus(requestToAction?.status)
+                          ? 'Ends this request path. You can assign another vendor.'
+                          : "Ends this vendor's work. You can assign another vendor."}
+                      </Typography>
+                    </Box>
+                  }
+                  sx={{ alignItems: 'flex-start', mb: 1 }}
+                />
+                <FormControlLabel
+                  value="resubmit"
+                  control={<Radio color="warning" />}
+                  label={
+                    <Box>
+                      <Typography variant="body1" sx={{ fontWeight: 500 }}>
+                        {isEmailRoleRejectedStatus(requestToAction?.status)
+                          ? 'Forward to vendor'
+                          : 'Allow resubmit'}
+                      </Typography>
+                      <Typography variant="body2" sx={{ color: '#666' }}>
+                        {isEmailRoleRejectedStatus(requestToAction?.status)
+                          ? 'Send back to the same vendor so they can edit and send quotation again.'
+                          : 'Same vendor can edit and send quotation again. You cannot re-assign.'}
+                      </Typography>
+                    </Box>
+                  }
+                  sx={{ alignItems: 'flex-start' }}
+                />
+              </RadioGroup>
+            </FormControl>
+          )}
           
           <TextField
             fullWidth
@@ -4748,7 +5957,7 @@ export default function AreaHeadRequests() {
             variant="outlined"
             required
             error={rejectionComment !== undefined && rejectionComment.trim() === ''}
-            sx={{ mt: 2 }}
+            sx={{ mt: 1 }}
             helperText="A comment is required to reject this request"
           />
         </DialogContent>
@@ -4866,11 +6075,15 @@ export default function AreaHeadRequests() {
           <Typography variant="body2" sx={{ color: '#666', mb: 1 }}>
             Choose from available SAP vendors to assign this request for quotation.
           </Typography>
-          {requestToAction?.dealer?.district && (
+          {requestToAction?.is_manual_survey ? (
+            <Typography variant="body2" sx={{ color: '#1976d2', mb: 2, fontStyle: 'italic' }}>
+              Manual Survey{requestToAction.region ? ` — ${requestToAction.region}` : ''}. Showing all vendors.
+            </Typography>
+          ) : requestToAction?.dealer?.district ? (
             <Typography variant="body2" sx={{ color: '#1976d2', mb: 2, fontStyle: 'italic' }}>
               Showing vendors from <strong>{requestToAction.dealer.district}</strong> region only.
             </Typography>
-          )}
+          ) : null}
           
           {loadingVendors ? (
             <Typography>Loading vendors...</Typography>
@@ -5231,22 +6444,16 @@ export default function AreaHeadRequests() {
                         const isFees = selectedRequestType?.request_type === 'fees';
                         
                         if (isManual) {
-                          // For manual type: set price_per_sqft from API, keep existing width/height, calculate price
                           const pricePerSqft = selectedRequestType?.price || '';
-                          const widthFt = parseFloat(newItems[index].width) || 0;
-                          const heightFt = parseFloat(newItems[index].height) || 0;
-                          const areaSqft = widthFt * heightFt;
-                          const pricePerSqftNum = parseFloat(pricePerSqft) || 0;
-                          const total = areaSqft * pricePerSqftNum;
-                          
-                          newItems[index] = { 
-                            ...newItems[index], 
+                          const nextItem = {
+                            ...newItems[index],
                             request_type_id: newValue?.id || '',
                             price_per_sqft: pricePerSqft,
-                            price: isNaN(total) ? '' : Number(total.toFixed(2))
+                            quantity: isEnableQuantityFlag(selectedRequestType?.enable_quantity) ? (newItems[index].quantity || '1') : newItems[index].quantity,
                           };
+                          nextItem.price = calcFixedOrManualTotal(nextItem, selectedRequestType);
+                          newItems[index] = nextItem;
                         } else if (isFees) {
-                          // For fees type: set width/height to 0, price_per_sqft from API, keep existing price (editable)
                           const pricePerSqft = selectedRequestType?.price || '';
                           newItems[index] = { 
                             ...newItems[index], 
@@ -5254,25 +6461,19 @@ export default function AreaHeadRequests() {
                             width: '0',
                             height: '0',
                             price_per_sqft: pricePerSqft,
-                            price: newItems[index].price || '' // Keep existing price, allow editing
+                            price: newItems[index].price || '',
+                            quantity: isEnableQuantityFlag(selectedRequestType?.enable_quantity) ? (newItems[index].quantity || '1') : newItems[index].quantity,
                           };
                         } else {
-                          // For fixed type: use existing behavior
                           const pricePerSqft = selectedRequestType?.price || '';
-                          newItems[index] = { 
-                            ...newItems[index], 
+                          const nextItem = {
+                            ...newItems[index],
                             request_type_id: newValue?.id || '',
                             price_per_sqft: pricePerSqft,
-                            // Recalculate price if width and height are already set
-                            price: (() => {
-                              const widthFt = parseFloat(newItems[index].width) || 0;
-                              const heightFt = parseFloat(newItems[index].height) || 0;
-                              const areaSqft = widthFt * heightFt;
-                              const pricePerSqftNum = parseFloat(pricePerSqft) || 0;
-                              const total = areaSqft * pricePerSqftNum;
-                              return isNaN(total) ? '' : Number(total.toFixed(2));
-                            })()
+                            quantity: isEnableQuantityFlag(selectedRequestType?.enable_quantity) ? (newItems[index].quantity || '1') : newItems[index].quantity,
                           };
+                          nextItem.price = calcFixedOrManualTotal(nextItem, selectedRequestType);
+                          newItems[index] = nextItem;
                         }
                         handleEditFormChange('request_items', newItems);
                       }}
@@ -5307,12 +6508,7 @@ export default function AreaHeadRequests() {
                           if (isFees) return;
                           
                           newItems[index] = { ...newItems[index], width: e.target.value };
-                          const widthFt = parseFloat(newItems[index].width) || 0;
-                          const heightFt = parseFloat(newItems[index].height) || 0;
-                          const areaSqft = widthFt * heightFt;
-                          const pricePerSqft = parseFloat(newItems[index].price_per_sqft) || 0;
-                          const total = areaSqft * pricePerSqft;
-                          newItems[index].price = isNaN(total) ? '' : Number(total.toFixed(2));
+                          newItems[index].price = calcFixedOrManualTotal(newItems[index], selectedRequestType);
                           handleEditFormChange('request_items', newItems);
                         }}
                         variant="outlined"
@@ -5341,12 +6537,7 @@ export default function AreaHeadRequests() {
                           if (isFees) return;
                           
                           newItems[index] = { ...newItems[index], height: e.target.value };
-                          const widthFt = parseFloat(newItems[index].width) || 0;
-                          const heightFt = parseFloat(newItems[index].height) || 0;
-                          const areaSqft = widthFt * heightFt;
-                          const pricePerSqft = parseFloat(newItems[index].price_per_sqft) || 0;
-                          const total = areaSqft * pricePerSqft;
-                          newItems[index].price = isNaN(total) ? '' : Number(total.toFixed(2));
+                          newItems[index].price = calcFixedOrManualTotal(newItems[index], selectedRequestType);
                           handleEditFormChange('request_items', newItems);
                         }}
                         variant="outlined"
@@ -5384,12 +6575,7 @@ export default function AreaHeadRequests() {
                           // Only allow editing for manual types (not fees or fixed)
                           if (isManual && !isFees) {
                             newItems[index] = { ...newItems[index], price_per_sqft: e.target.value };
-                            const widthFt = parseFloat(newItems[index].width) || 0;
-                            const heightFt = parseFloat(newItems[index].height) || 0;
-                            const areaSqft = widthFt * heightFt;
-                            const pricePerSqft = parseFloat(e.target.value) || 0;
-                            const total = areaSqft * pricePerSqft;
-                            newItems[index].price = isNaN(total) ? '' : Number(total.toFixed(2));
+                            newItems[index].price = calcFixedOrManualTotal(newItems[index], selectedRequestType);
                             handleEditFormChange('request_items', newItems);
                           }
                         }}
@@ -5408,6 +6594,34 @@ export default function AreaHeadRequests() {
                           return 'per square foot';
                         })()}
                       />
+                      {isEnableQuantityFlag(requestTypes.find(rt => rt.id === item.request_type_id)?.enable_quantity) && (
+                        <TextField
+                          label="Quantity"
+                          type="number"
+                          value={item.quantity !== undefined && item.quantity !== null && item.quantity !== '' ? String(item.quantity) : '1'}
+                          onChange={(e) => {
+                            const newItems = [...editFormData.request_items];
+                            const selectedRequestType = requestTypes.find(rt => rt.id === newItems[index].request_type_id);
+                            const isFees = selectedRequestType?.request_type === 'fees';
+                            const oldQty = getQtyMultiplier(newItems[index], selectedRequestType);
+                            newItems[index] = { ...newItems[index], quantity: e.target.value };
+                            if (isFees) {
+                              const newQty = getQtyMultiplier(newItems[index], selectedRequestType);
+                              const currentPrice = parseFloat(newItems[index].price) || 0;
+                              const unit = oldQty > 0 ? currentPrice / oldQty : currentPrice;
+                              newItems[index].price = Number((unit * newQty).toFixed(2));
+                            } else {
+                              newItems[index].price = calcFixedOrManualTotal(newItems[index], selectedRequestType);
+                            }
+                            handleEditFormChange('request_items', newItems);
+                          }}
+                          variant="outlined"
+                          disabled={isLoading}
+                          sx={{ flex: 1, minWidth: 120 }}
+                          helperText="Optional, default 1"
+                          inputProps={{ step: '1', min: '1' }}
+                        />
+                      )}
                       <TextField
                         label="Total Cost Per Item"
                         type="number"
@@ -5420,13 +6634,8 @@ export default function AreaHeadRequests() {
                             return item.price !== undefined && item.price !== null && item.price !== '' ? String(item.price) : '';
                           }
                           
-                          // For manual and fixed: calculate from area × price per sqft
-                          const widthFt = parseFloat(item.width) || 0;
-                          const heightFt = parseFloat(item.height) || 0;
-                          const areaSqft = widthFt * heightFt;
-                          const pricePerSqft = parseFloat(item.price_per_sqft) || 0;
-                          const total = areaSqft * pricePerSqft;
-                          return isNaN(total) ? '0.00' : total.toFixed(2);
+                          const total = calcFixedOrManualTotal(item, selectedRequestType);
+                          return total === '' ? '0.00' : Number(total).toFixed(2);
                         })()}
                         onChange={(e) => {
                           const newItems = [...editFormData.request_items];
@@ -5449,7 +6658,9 @@ export default function AreaHeadRequests() {
                         helperText={(() => {
                           const selectedRequestType = requestTypes.find(rt => rt.id === item.request_type_id);
                           if (selectedRequestType?.request_type === 'fees') return 'Editable for fees type';
-                          return 'Area × price per ft²';
+                          return isEnableQuantityFlag(selectedRequestType?.enable_quantity)
+                            ? 'Area × price per ft² × quantity'
+                            : 'Area × price per ft²';
                         })()}
                         inputProps={{ step: '0.01', min: '0' }}
                       />
@@ -5482,7 +6693,8 @@ export default function AreaHeadRequests() {
                         width: '', 
                         height: '', 
                         price: '', 
-                        price_per_sqft: '' 
+                        price_per_sqft: '',
+                        quantity: '1',
                       }];
                       handleEditFormChange('request_items', newItems);
                     }}
@@ -5506,7 +6718,7 @@ export default function AreaHeadRequests() {
                       type="number"
                       value={(() => {
                         if (!editFormData.request_items || !Array.isArray(editFormData.request_items)) return '0.00';
-                        const total = editFormData.request_items.reduce((sum, it) => {
+                          const total = editFormData.request_items.reduce((sum, it) => {
                           const selectedRequestType = requestTypes.find(rt => rt.id === it.request_type_id);
                           const isFees = selectedRequestType?.request_type === 'fees';
                           
@@ -5516,13 +6728,8 @@ export default function AreaHeadRequests() {
                             return sum + (isNaN(price) ? 0 : price);
                           }
                           
-                          // For manual and fixed: calculate area × price_per_sqft
-                          const widthFt = parseFloat(it.width) || 0;
-                          const heightFt = parseFloat(it.height) || 0;
-                          const areaSqft = widthFt * heightFt;
-                          const pricePerSqft = parseFloat(it.price_per_sqft) || 0;
-                          const itemTotal = areaSqft * pricePerSqft;
-                          return sum + (isNaN(itemTotal) ? 0 : itemTotal);
+                          const itemTotal = calcFixedOrManualTotal(it, selectedRequestType);
+                          return sum + (itemTotal === '' ? 0 : itemTotal);
                         }, 0);
                         return total.toFixed(2);
                       })()}
@@ -5579,10 +6786,7 @@ export default function AreaHeadRequests() {
                 InputLabelProps={{
                   shrink: true,
                 }}
-                disabled={isLoading || (editingRequest?.last_installation_date && String(editingRequest.last_installation_date).trim() !== '')}
-                helperText={editingRequest?.last_installation_date && String(editingRequest.last_installation_date).trim() !== '' 
-                  ? 'Last installation date cannot be changed once set' 
-                  : ''}
+                disabled={isLoading}
               />
 
               {/* Site Photos Upload */}
@@ -5639,8 +6843,7 @@ export default function AreaHeadRequests() {
                         variant="outlined"
                         onClick={() => openFileInNewTab(fileUrl)}
                         onDelete={() => {
-                          const newFiles = existingSitePhotos.filter((_, i) => i !== index);
-                          setExistingSitePhotos(newFiles);
+                          setExistingSitePhotos((prev) => prev.filter((_, i) => i !== index));
                         }}
                         sx={{ 
                           mr: 1, 
@@ -5732,8 +6935,7 @@ export default function AreaHeadRequests() {
                         variant="outlined"
                         onClick={() => openFileInNewTab(fileUrl)}
                         onDelete={() => {
-                          const newFiles = existingOldBoardPhotos.filter((_, i) => i !== index);
-                          setExistingOldBoardPhotos(newFiles);
+                          setExistingOldBoardPhotos((prev) => prev.filter((_, i) => i !== index));
                         }}
                         sx={{ 
                           mr: 1, 
@@ -5799,6 +7001,131 @@ export default function AreaHeadRequests() {
             }}
           >
             {isLoading ? 'Updating...' : 'Update Request'}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* Director / Additional Director recipient picker */}
+      <Dialog
+        open={recipientPickerOpen}
+        onClose={() => {
+          if (recipientSendLoading) return;
+          setRecipientPickerOpen(false);
+          setRecipientPickerMode(null);
+          setRecipientPickerRows([]);
+          setSelectedRecipientIds([]);
+          setRecipientOptions([]);
+        }}
+        aria-labelledby="recipient-picker-dialog-title"
+        PaperProps={{
+          sx: {
+            backgroundColor: '#ffffff',
+            minWidth: { xs: '90vw', sm: '480px' },
+            maxWidth: '560px',
+          },
+        }}
+      >
+        <DialogTitle
+          id="recipient-picker-dialog-title"
+          sx={{ color: 'primary.main', fontWeight: 'bold' }}
+        >
+          {recipientPickerMode === 'additional_director'
+            ? 'Select Additional Director'
+            : 'Select Director'}
+        </DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" sx={{ color: '#666', mb: 2 }}>
+            Choose who should receive the email for{' '}
+            <strong>{recipientPickerRows.length}</strong> selected request
+            {recipientPickerRows.length === 1 ? '' : 's'}
+            {recipientPickerRows.some((r) => !!r.is_manual_survey) ? ' (Manual Survey)' : ''}.
+            Only one recipient can be selected.
+          </Typography>
+          {recipientPickerLoading ? (
+            <Box sx={{ display: 'flex', justifyContent: 'center', py: 3 }}>
+              <CircularProgress size={32} />
+            </Box>
+          ) : recipientOptions.length === 0 ? (
+            <Alert severity="warning">
+              No{' '}
+              {recipientPickerMode === 'additional_director'
+                ? 'additional directors'
+                : 'directors'}{' '}
+              found.
+            </Alert>
+          ) : (
+            <RadioGroup
+              value={selectedRecipientIds[0] != null ? String(selectedRecipientIds[0]) : ''}
+              onChange={(e) => {
+                const raw = e.target.value;
+                const match = recipientOptions.find((u) => String(u.id) === raw);
+                setSelectedRecipientIds(match ? [match.id] : []);
+              }}
+              sx={{ maxHeight: 320, overflowY: 'auto' }}
+            >
+              {recipientOptions.map((user) => {
+                const label =
+                  (user.card_name && String(user.card_name).trim()) ||
+                  user.username ||
+                  `User ${user.id}`;
+                return (
+                  <FormControlLabel
+                    key={user.id}
+                    value={String(user.id)}
+                    control={<Radio />}
+                    label={
+                      <Box>
+                        <Typography variant="body2" sx={{ fontWeight: 500 }}>
+                          {label}
+                        </Typography>
+                        {user.email ? (
+                          <Typography variant="caption" sx={{ color: '#888' }}>
+                            {user.email}
+                          </Typography>
+                        ) : (
+                          <Typography variant="caption" sx={{ color: '#c62828' }}>
+                            No email on file
+                          </Typography>
+                        )}
+                      </Box>
+                    }
+                  />
+                );
+              })}
+            </RadioGroup>
+          )}
+        </DialogContent>
+        <DialogActions sx={{ p: 2, gap: 1 }}>
+          <Button
+            onClick={() => {
+              setRecipientPickerOpen(false);
+              setRecipientPickerMode(null);
+              setRecipientPickerRows([]);
+              setSelectedRecipientIds([]);
+              setRecipientOptions([]);
+            }}
+            variant="outlined"
+            disabled={recipientSendLoading}
+            sx={{
+              color: '#666',
+              borderColor: '#ddd',
+              '&:hover': { borderColor: '#999', backgroundColor: '#f5f5f5' },
+            }}
+          >
+            Cancel
+          </Button>
+          <Button
+            onClick={handleConfirmRecipientSend}
+            variant="contained"
+            color="primary"
+            disabled={
+              recipientSendLoading ||
+              recipientPickerLoading ||
+              recipientOptions.length === 0 ||
+              selectedRecipientIds.length === 0
+            }
+          >
+            {recipientSendLoading ? 'Sending...' : 'Send'}
           </Button>
         </DialogActions>
       </Dialog>
@@ -5990,6 +7317,9 @@ export default function AreaHeadRequests() {
                   <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 1 }}>
                     <Typography variant="subtitle2" sx={{ fontWeight: 'bold', color: '#b71c1c' }}>
                       {comment.user ? comment.user.username : 'Unknown User'}
+                      {comment.comment_type === 'finance_rejection' && (
+                        <Chip label="Finance Rejection" size="small" color="error" sx={{ ml: 1, height: 20 }} />
+                      )}
                     </Typography>
                     <Typography variant="caption" sx={{ color: '#666' }}>
                       {comment.created_at ? new Date(comment.created_at).toLocaleString() : 'Unknown Date'}
@@ -6132,6 +7462,11 @@ export default function AreaHeadRequests() {
                                 Price per sqft: Rs {parseFloat(item.price_per_sqft).toFixed(2)}
                               </Typography>
                             )}
+                            {item.quantity !== null && item.quantity !== undefined && parseInt(item.quantity, 10) > 0 && (
+                              <Typography variant="body2" sx={{ color: '#333', mb: 0.5 }}>
+                                Quantity: {item.quantity}
+                              </Typography>
+                            )}
                             {/* Always show total price if available */}
                             {item.price && (
                               <Typography variant="body2" sx={{ color: '#333', mb: 0.5 }}>
@@ -6188,6 +7523,25 @@ export default function AreaHeadRequests() {
         onClearMessage={() => setNewComment('')}
       />
 
+      {/* RFQ Comments Dialog (read-only for area head) */}
+      <CommentsDialog
+        addCommentDialogOpen={false}
+        onCloseAddComment={cancelRfqComments}
+        onConfirmAddComment={() => {}}
+        newComment=""
+        onCommentChange={() => {}}
+        isLoading={false}
+        requestId={requestToAction?.id}
+        messagesDialogOpen={rfqCommentsDialogOpen}
+        onCloseMessages={cancelRfqComments}
+        messages={rfqComments}
+        loadingMessages={loadingRfqComments}
+        canAddComment={false}
+        currentUser={user}
+        onSendMessage={() => {}}
+        onClearMessage={() => {}}
+      />
+
       {/* Detailed View Modal */}
       <Dialog
         open={detailedViewModalOpen}
@@ -6214,11 +7568,15 @@ export default function AreaHeadRequests() {
             mb: 1,
           }}
         >
-          Request Details - #{selectedDetailedRequest?.id}
+          <Box sx={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap' }}>
+            Request Details - #{selectedDetailedRequest?.id}
+            <ManualSurveyHighlight request={selectedDetailedRequest} compact />
+          </Box>
         </DialogTitle>
         <DialogContent>
           {selectedDetailedRequest && (
             <Box sx={{ display: 'flex', flexDirection: 'column', gap: 3, pt: 2 }}>
+              <ManualSurveyHighlight request={selectedDetailedRequest} />
               {/* Dealer Information */}
               <Paper variant="outlined" sx={{ p: 3, borderRadius: 2, backgroundColor: '#f8f9fa' }}>
                 <Typography variant="h6" sx={{ fontWeight: 'bold', mb: 2, color: 'primary.main' }}>
@@ -6277,7 +7635,7 @@ export default function AreaHeadRequests() {
                   <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                     {selectedDetailedRequest.requestItems.map((item, index) => (
                       <Paper key={index} variant="outlined" sx={{ p: 2, borderRadius: 2, backgroundColor: '#ffffff' }}>
-                        <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr 1fr', gap: 2, alignItems: 'center' }}>
+                        <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr 1fr 1fr', gap: 2, alignItems: 'center' }}>
                           <Box>
                             <Typography variant="subtitle2" sx={{ fontWeight: 'bold', color: '#666', mb: 0.5 }}>
                               Request Type
@@ -6308,6 +7666,14 @@ export default function AreaHeadRequests() {
                             </Typography>
                             <Typography variant="body2">
                               {item.price_per_square_foot ? `₨${parseFloat(item.price_per_square_foot).toFixed(2)}` : 'N/A'}
+                            </Typography>
+                          </Box>
+                          <Box>
+                            <Typography variant="subtitle2" sx={{ fontWeight: 'bold', color: '#666', mb: 0.5 }}>
+                              Quantity
+                            </Typography>
+                            <Typography variant="body2">
+                              {item.quantity != null && item.quantity !== '' ? item.quantity : '1'}
                             </Typography>
                           </Box>
                           <Box>
@@ -6345,6 +7711,59 @@ export default function AreaHeadRequests() {
                   </Typography>
                 )}
               </Paper>
+
+              {/* Survey Details — shown only when survey data is available */}
+              {(
+                (selectedDetailedRequest.surveyRequestItems &&
+                  selectedDetailedRequest.surveyRequestItems.length > 0) ||
+                (selectedDetailedRequest.surveyComments &&
+                  selectedDetailedRequest.surveyComments.length > 0)
+              ) && (
+                <Paper variant="outlined" sx={{ p: 3, borderRadius: 2, backgroundColor: '#f8f9fa' }}>
+                  <Typography variant="h6" sx={{ fontWeight: 'bold', mb: 2, color: 'primary.main' }}>
+                    📝 Survey Details
+                  </Typography>
+
+                  {selectedDetailedRequest.surveyRequestItems?.length > 0 && (
+                    <Box sx={{ mb: selectedDetailedRequest.surveyComments?.length > 0 ? 3 : 0 }}>
+                      <Typography variant="subtitle1" sx={{ fontWeight: 'bold', mb: 1 }}>
+                        Suggested Request Items
+                      </Typography>
+                      <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
+                        {selectedDetailedRequest.surveyRequestItems.map((item) => (
+                          <Chip
+                            key={item.id}
+                            label={item.requestType?.name || `Request Type #${item.request_item_id}`}
+                            color="primary"
+                            variant="outlined"
+                          />
+                        ))}
+                      </Box>
+                    </Box>
+                  )}
+
+                  {selectedDetailedRequest.surveyComments?.length > 0 && (
+                    <Box>
+                      <Typography variant="subtitle1" sx={{ fontWeight: 'bold', mb: 1 }}>
+                        Survey Comments
+                      </Typography>
+                      <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+                        {selectedDetailedRequest.surveyComments.map((surveyComment) => (
+                          <Paper
+                            key={surveyComment.id}
+                            variant="outlined"
+                            sx={{ p: 2, borderRadius: 1, backgroundColor: '#ffffff' }}
+                          >
+                            <Typography variant="body1" sx={{ whiteSpace: 'pre-wrap' }}>
+                              {surveyComment.comment}
+                            </Typography>
+                          </Paper>
+                        ))}
+                      </Box>
+                    </Box>
+                  )}
+                </Paper>
+              )}
 
               {/* Warranty & Installation Info */}
               <Paper variant="outlined" sx={{ p: 3, borderRadius: 2, backgroundColor: '#f8f9fa' }}>
@@ -6392,34 +7811,18 @@ export default function AreaHeadRequests() {
                   📎 Attachments
                 </Typography>
                 
-                {/* Site Photos */}
+                {/* Site Photos — images inline; PDF/other open in new tab */}
                 <Box sx={{ mb: 3 }}>
                   <Typography variant="subtitle1" sx={{ fontWeight: 'bold', mb: 1 }}>
                     Site Photos
                   </Typography>
-                  {selectedDetailedRequest.site_photo_attachement && selectedDetailedRequest.site_photo_attachement.length > 0 ? (
-                    <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
-                      {selectedDetailedRequest.site_photo_attachement.map((file, index) => {
-                        const { url, fileName } = getFileUrlAndName(file, index, `Site Photo ${index + 1}`);
-                        const fileUrl = url.startsWith('data:') || url.startsWith('http') ? url : (url.startsWith('/') ? `${BASE_URL}${url}` : `${BASE_URL}/uploads/site_photos/${url}`);
-                        return (
-                          <Chip
-                            key={`site-${index}`}
-                            label={fileName}
-                            size="small"
-                            color="primary"
-                            variant="outlined"
-                            onClick={() => openFileInNewTab(fileUrl)}
-                            sx={{ cursor: 'pointer', '&:hover': { backgroundColor: '#e3f2fd' } }}
-                          />
-                        );
-                      })}
-                    </Box>
-                  ) : (
-                    <Typography variant="body2" sx={{ color: '#666', fontStyle: 'italic' }}>
-                      No site photos uploaded
-                    </Typography>
-                  )}
+                  <AttachmentFilesDisplay
+                    files={selectedDetailedRequest.site_photo_attachement}
+                    uploadFolder="site_photos"
+                    fallbackLabel="Site Photo"
+                    chipColor="primary"
+                    emptyText="No site photos uploaded"
+                  />
                 </Box>
 
                 {/* Old Board Photos */}
@@ -6427,29 +7830,13 @@ export default function AreaHeadRequests() {
                   <Typography variant="subtitle1" sx={{ fontWeight: 'bold', mb: 1 }}>
                     Old Board Photos
                   </Typography>
-                  {selectedDetailedRequest.old_board_photo_attachment && selectedDetailedRequest.old_board_photo_attachment.length > 0 ? (
-                    <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
-                      {selectedDetailedRequest.old_board_photo_attachment.map((file, index) => {
-                        const { url, fileName } = getFileUrlAndName(file, index, `Old Board Photo ${index + 1}`);
-                        const fileUrl = url.startsWith('data:') || url.startsWith('http') ? url : (url.startsWith('/') ? `${BASE_URL}${url}` : `${BASE_URL}/uploads/old_board_photos/${url}`);
-                        return (
-                          <Chip
-                            key={`old-${index}`}
-                            label={fileName}
-                            size="small"
-                            color="secondary"
-                            variant="outlined"
-                            onClick={() => openFileInNewTab(fileUrl)}
-                            sx={{ cursor: 'pointer', '&:hover': { backgroundColor: '#f3e5f5' } }}
-                          />
-                        );
-                      })}
-                    </Box>
-                  ) : (
-                    <Typography variant="body2" sx={{ color: '#666', fontStyle: 'italic' }}>
-                      No old board photos uploaded
-                    </Typography>
-                  )}
+                  <AttachmentFilesDisplay
+                    files={selectedDetailedRequest.old_board_photo_attachment}
+                    uploadFolder="old_board_photos"
+                    fallbackLabel="Old Board Photo"
+                    chipColor="secondary"
+                    emptyText="No old board photos uploaded"
+                  />
                 </Box>
 
                 {/* Survey Forms */}
@@ -6457,29 +7844,13 @@ export default function AreaHeadRequests() {
                   <Typography variant="subtitle1" sx={{ fontWeight: 'bold', mb: 1 }}>
                     Survey Forms
                   </Typography>
-                  {selectedDetailedRequest.survey_form_attachments && selectedDetailedRequest.survey_form_attachments.length > 0 ? (
-                    <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
-                      {selectedDetailedRequest.survey_form_attachments.map((file, index) => {
-                        const { url, fileName } = getFileUrlAndName(file, index, `Survey Form ${index + 1}`);
-                        const fileUrl = url.startsWith('data:') || url.startsWith('http') ? url : (url.startsWith('/') ? `${BASE_URL}${url}` : `${BASE_URL}/uploads/survey_forms/${url}`);
-                        return (
-                          <Chip
-                            key={`survey-${index}`}
-                            label={fileName}
-                            size="small"
-                            color="success"
-                            variant="outlined"
-                            onClick={() => openFileInNewTab(fileUrl)}
-                            sx={{ cursor: 'pointer', '&:hover': { backgroundColor: '#e8f5e8' } }}
-                          />
-                        );
-                      })}
-                    </Box>
-                  ) : (
-                    <Typography variant="body2" sx={{ color: '#666', fontStyle: 'italic' }}>
-                      No survey forms uploaded
-                    </Typography>
-                  )}
+                  <AttachmentFilesDisplay
+                    files={selectedDetailedRequest.survey_form_attachments}
+                    uploadFolder="survey_forms"
+                    fallbackLabel="Survey Form"
+                    chipColor="success"
+                    emptyText="No survey forms uploaded"
+                  />
                 </Box>
               </Paper>
 
@@ -6496,6 +7867,7 @@ export default function AreaHeadRequests() {
                     <Chip 
                       label={
                         selectedDetailedRequest.status === 'invoice_sent' ? 'Invoice Received' :
+                        selectedDetailedRequest.status === 'invoice_approved' ? 'Executive verified' :
                         selectedDetailedRequest.status || 'Not Decided'
                       } 
                       variant="filled" 
@@ -6507,8 +7879,9 @@ export default function AreaHeadRequests() {
                         selectedDetailedRequest.status === 'Rfq' ? 'info' :
                         selectedDetailedRequest.status === 'quotation sent' ? 'secondary' :
                         selectedDetailedRequest.status === 'invoice_sent' ? 'primary' :
+                        selectedDetailedRequest.status === 'invoice_approved' ? 'success' :
                         selectedDetailedRequest.status === 'payment_released' ? 'success' :
-                        selectedDetailedRequest.status === 'ceo_pending' ? 'warning' :
+                        isEmailApprovalPendingStatus(selectedDetailedRequest.status) ? 'warning' :
                         selectedDetailedRequest.status === 'under_review' ? 'info' :
                         'default'
                       }
@@ -6554,6 +7927,43 @@ export default function AreaHeadRequests() {
                         })() : 'N/A'}
                     </Typography>
                   </Box>
+                  {isEmailApprovalPendingStatus(selectedDetailedRequest.status) && (
+                    <>
+                      <Box>
+                        <Typography variant="subtitle2" sx={{ fontWeight: 'bold', color: '#666', mb: 0.5 }}>
+                          CEO Email Sent
+                        </Typography>
+                        <Chip
+                          label={selectedDetailedRequest.is_email === true ? 'Yes' : 'No'}
+                          size="small"
+                          color={selectedDetailedRequest.is_email === true ? 'success' : 'default'}
+                          variant={selectedDetailedRequest.is_email === true ? 'filled' : 'outlined'}
+                        />
+                      </Box>
+                      <Box>
+                        <Typography variant="subtitle2" sx={{ fontWeight: 'bold', color: '#666', mb: 0.5 }}>
+                          Director Email Sent
+                        </Typography>
+                        <Chip
+                          label={selectedDetailedRequest.is_director_email_sent === true ? 'Yes' : 'No'}
+                          size="small"
+                          color={selectedDetailedRequest.is_director_email_sent === true ? 'success' : 'default'}
+                          variant={selectedDetailedRequest.is_director_email_sent === true ? 'filled' : 'outlined'}
+                        />
+                      </Box>
+                      <Box>
+                        <Typography variant="subtitle2" sx={{ fontWeight: 'bold', color: '#666', mb: 0.5 }}>
+                          Additional Director Email Sent
+                        </Typography>
+                        <Chip
+                          label={selectedDetailedRequest.is_additional_director_email_sent === true ? 'Yes' : 'No'}
+                          size="small"
+                          color={selectedDetailedRequest.is_additional_director_email_sent === true ? 'success' : 'default'}
+                          variant={selectedDetailedRequest.is_additional_director_email_sent === true ? 'filled' : 'outlined'}
+                        />
+                      </Box>
+                    </>
+                  )}
                 </Box>
               </Paper>
             </Box>
@@ -6579,40 +7989,85 @@ export default function AreaHeadRequests() {
         </DialogActions>
       </Dialog>
 
-      {/* Manual Approval Modal */}
+      {/* Manual Approval Modal (single or bulk — both use manual approval batch API) */}
       <Dialog
-        open={manualApprovalModalOpen}
-        onClose={() => setManualApprovalModalOpen(false)}
-        aria-labelledby="manual-approval-dialog-title"
+        open={bulkManualApprovalModalOpen}
+        onClose={() => setBulkManualApprovalModalOpen(false)}
+        maxWidth="lg"
+        fullWidth
+        aria-labelledby="bulk-manual-approval-dialog-title"
         PaperProps={{
           sx: {
             backgroundColor: '#ffffff',
-            minWidth: '500px',
-            maxWidth: '600px',
             borderRadius: 2,
             boxShadow: 6,
           }
         }}
       >
-        <DialogTitle 
-          id="manual-approval-dialog-title"
-          sx={{ 
-            color: 'success.main',
+        <DialogTitle
+          id="bulk-manual-approval-dialog-title"
+          sx={{
+            color: 'warning.main',
             fontWeight: 'bold',
             borderBottom: '1px solid #eaeaea',
             padding: '20px 24px 16px 24px'
           }}
         >
-          Manual Approval
+          Manual Approval — {bulkManualApprovalRows.length} Request(s)
         </DialogTitle>
-        
+
         <DialogContent sx={{ padding: '20px 24px' }}>
-          <Box sx={{ mb: 3 }}>
-            <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-              Request ID: {selectedRequest?.id}
-            </Typography>
-            <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-              Dealer: {selectedRequest?.dealer?.name || selectedRequest?.dealerName || 'N/A'}
+          <TableContainer component={Paper} variant="outlined" sx={{ mb: 3, maxHeight: 360 }}>
+            <Table size="small" stickyHeader>
+              <TableHead>
+                <TableRow>
+                  <TableCell sx={{ fontWeight: 'bold' }}>Request ID</TableCell>
+                  <TableCell sx={{ fontWeight: 'bold' }}>Dealer Name</TableCell>
+                  <TableCell sx={{ fontWeight: 'bold' }}>Vendor Name</TableCell>
+                  <TableCell sx={{ fontWeight: 'bold' }}>Created By</TableCell>
+                  <TableCell sx={{ fontWeight: 'bold' }}>Request Items</TableCell>
+                  <TableCell sx={{ fontWeight: 'bold' }} align="right">Total Amount</TableCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {bulkManualApprovalRows.map((row) => {
+                  const dealerLabel = row.is_manual_survey
+                    ? `${row.dealer_code_temp || row.dealer?.name || 'Untitled'} (manual survey)`
+                    : (row.dealer?.name || 'N/A');
+                  const itemsLabel = (row.requestItems || [])
+                    .map((item) => {
+                      const qty = item.quantity && item.quantity > 1 ? ` x${item.quantity}` : '';
+                      return `${item.requestType?.name || 'N/A'} (${item.width || '-'} x ${item.height || '-'})${qty}`;
+                    })
+                    .join(', ');
+
+                  return (
+                    <TableRow key={row.id} hover>
+                      <TableCell>{row.id}</TableCell>
+                      <TableCell>{dealerLabel}</TableCell>
+                      <TableCell>{row.vendor?.card_name || row.vendor_name || row.vendor_code || 'N/A'}</TableCell>
+                      <TableCell>{getShopboardCreatedByDisplay(row)}</TableCell>
+                      <TableCell sx={{ maxWidth: 320 }}>
+                        <Typography variant="body2" sx={{ whiteSpace: 'normal', wordBreak: 'break-word' }}>
+                          {itemsLabel || 'N/A'}
+                        </Typography>
+                      </TableCell>
+                      <TableCell align="right">
+                        Rs. {Number(row.total_cost || 0).toLocaleString('en-PK', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </TableContainer>
+
+          <Box sx={{ mb: 3, display: 'flex', justifyContent: 'flex-end' }}>
+            <Typography variant="subtitle1" sx={{ fontWeight: 'bold' }}>
+              Grand Total: Rs.{' '}
+              {bulkManualApprovalRows
+                .reduce((sum, row) => sum + (parseFloat(row.total_cost) || 0), 0)
+                .toLocaleString('en-PK', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </Typography>
           </Box>
 
@@ -6621,23 +8076,23 @@ export default function AreaHeadRequests() {
             multiline
             rows={4}
             label="Reason for Manual Approval *"
-            value={manualApprovalReason}
-            onChange={(e) => setManualApprovalReason(e.target.value)}
-            placeholder="Enter the reason for manual approval..."
+            value={bulkManualApprovalReason}
+            onChange={(e) => setBulkManualApprovalReason(e.target.value)}
+            placeholder="Enter the reason for manual approval (applies to all selected requests)..."
             sx={{ mb: 3 }}
             required
-            error={!manualApprovalReason || manualApprovalReason.trim() === ''}
-            helperText={(!manualApprovalReason || manualApprovalReason.trim() === '') ? 'Reason for manual approval is required' : ''}
+            error={!bulkManualApprovalReason || bulkManualApprovalReason.trim() === ''}
+            helperText={(!bulkManualApprovalReason || bulkManualApprovalReason.trim() === '') ? 'Reason for manual approval is required' : ''}
           />
 
-          <Box sx={{ mb: 3 }}>
+          <Box sx={{ mb: 1 }}>
             <Typography variant="body2" sx={{ mb: 1, fontWeight: 'medium' }}>
               Upload File (Optional)
             </Typography>
             <input
               type="file"
               accept=".pdf,.doc,.docx,.jpg,.jpeg,.png"
-              onChange={(e) => setManualApprovalFile(e.target.files[0] || null)}
+              onChange={(e) => setBulkManualApprovalFile(e.target.files[0] || null)}
               style={{
                 width: '100%',
                 padding: '8px',
@@ -6646,38 +8101,38 @@ export default function AreaHeadRequests() {
                 fontSize: '14px'
               }}
             />
-            {manualApprovalFile && (
+            {bulkManualApprovalFile && (
               <Typography variant="caption" color="success.main" sx={{ mt: 1, display: 'block' }}>
-                File selected: {manualApprovalFile.name}
+                File selected: {bulkManualApprovalFile.name}
               </Typography>
             )}
+            <Typography variant="caption" color="text.secondary" sx={{ mt: 1, display: 'block' }}>
+              The signed form can also be uploaded later from the Manual Approvals page.
+            </Typography>
           </Box>
         </DialogContent>
-        
+
         <DialogActions sx={{ padding: '16px 24px 20px 24px', gap: 1 }}>
           <Button
-            onClick={() => setManualApprovalModalOpen(false)}
+            onClick={() => setBulkManualApprovalModalOpen(false)}
             variant="outlined"
             color="secondary"
-            disabled={manualApprovalLoading}
+            disabled={bulkManualApprovalLoading}
           >
             Cancel
           </Button>
           <Button
-            onClick={handleManualApprovalSubmit}
+            onClick={handleBulkManualApprovalSubmit}
             variant="contained"
             color="success"
-            disabled={manualApprovalLoading || !manualApprovalReason || manualApprovalReason.trim() === ''}
-            sx={{
-              minWidth: '120px',
-              fontWeight: 'bold'
-            }}
+            disabled={bulkManualApprovalLoading || !bulkManualApprovalReason || bulkManualApprovalReason.trim() === ''}
+            sx={{ minWidth: '160px', fontWeight: 'bold' }}
           >
-            {manualApprovalLoading ? 'Approving...' : 'Approve'}
+            {bulkManualApprovalLoading ? 'Approving...' : `Approve ${bulkManualApprovalRows.length} Request(s)`}
           </Button>
         </DialogActions>
       </Dialog>
-      
+
       {/* View Manual Approval Modal */}
       <Dialog
         open={viewManualApprovalModalOpen}
@@ -6731,12 +8186,13 @@ export default function AreaHeadRequests() {
                 </Typography>
               </Paper>
 
-              {/* Manual Approval File from DB (manual_approval_files) */}
-              {selectedManualApprovalRequest.manual_approval_files?.length > 0 && (
-                <Paper variant="outlined" sx={{ p: 2, borderRadius: 2 }}>
-                  <Typography variant="h6" sx={{ fontWeight: 'bold', mb: 2, color: '#ff9800' }}>
-                    Uploaded File
-                  </Typography>
+              {/* Manual approval form: the request's own file, or the shared batch form */}
+              <Paper variant="outlined" sx={{ p: 2, borderRadius: 2 }}>
+                <Typography variant="h6" sx={{ fontWeight: 'bold', mb: 2, color: '#ff9800' }}>
+                  Manual Approval Form
+                </Typography>
+
+                {selectedManualApprovalRequest.manual_approval_files?.length > 0 ? (
                   <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
                     {selectedManualApprovalRequest.manual_approval_files.map((file, idx) => (
                       <Box key={idx} sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
@@ -6744,6 +8200,14 @@ export default function AreaHeadRequests() {
                           File:
                         </Typography>
                         <Typography variant="body2">{file.fileName || 'N/A'}</Typography>
+                        {file.isBatchForm && (
+                          <Chip
+                            label={file.batchNumber ? `Batch ${file.batchNumber}` : 'Batch form'}
+                            size="small"
+                            color="info"
+                            variant="outlined"
+                          />
+                        )}
                         <Button
                           variant="contained"
                           color="primary"
@@ -6757,8 +8221,15 @@ export default function AreaHeadRequests() {
                       </Box>
                     ))}
                   </Box>
-                </Paper>
-              )}
+                ) : (
+                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
+                    <Chip label="Pending" color="warning" size="small" />
+                    <Typography variant="body2" color="text.secondary">
+                      No signed form has been uploaded for this request yet.
+                    </Typography>
+                  </Box>
+                )}
+              </Paper>
             </Box>
           )}
         </DialogContent>

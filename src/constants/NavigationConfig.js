@@ -72,6 +72,30 @@ export const NAVIGATION_CONFIG = {
     icon: '💸',
     requiredPermission: 'read'
   },
+  salesHeadManagement: {
+    displayName: 'Sales Head Management',
+    routerLink: '/sales-head-management',
+    icon: '🧭',
+    requiredPermission: 'read'
+  },
+  customSubDealers: {
+    displayName: 'Custom Sub Dealers',
+    routerLink: '/custom-sub-dealers',
+    icon: '🏪',
+    requiredPermission: 'read'
+  },
+  manualSurvey: {
+    displayName: 'Manual Survey',
+    routerLink: '/manual-survey',
+    icon: '📝',
+    requiredPermission: 'read'
+  },
+  manualApprovalBatch: {
+    displayName: 'Manual Approvals',
+    routerLink: '/manual-approvals',
+    icon: '🗂️',
+    requiredPermission: 'read'
+  },
   // dashboard: {
   //   displayName: 'Dashboard',
   //   routerLink: '/dashboard',

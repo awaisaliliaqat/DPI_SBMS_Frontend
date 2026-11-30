@@ -54,6 +54,8 @@ import PageContainer from '../components/PageContainer';
 import DynamicModal from '../components/DynamicModel';
 import InvoiceViewer from '../components/InvoiceViewer';
 import WorkOrderPDFGenerator from '../components/WorkOrderPDFGenerator';
+import ManualSurveyHighlight from '../components/ManualSurveyHighlight';
+import CommentsDialog from '../components/CommentsDialog';
 import { BASE_URL } from "../constants/Constants";
 import { 
   SHOPBOARD_REQUEST_STATUS, 
@@ -64,14 +66,89 @@ import {
 } from "../constants/VendorRequestStatus";
 import { useApi } from '../hooks/useApi';
 
+const isVendorInvoiceDocumentsStatus = (status) =>
+  status === SHOPBOARD_REQUEST_STATUS.INVOICE_SENT ||
+  status === SHOPBOARD_REQUEST_STATUS.FINANCE_REJECTED ||
+  status === SHOPBOARD_REQUEST_STATUS.SUBMITTED_FOR_PAYMENT ||
+  status === SHOPBOARD_REQUEST_STATUS.VOUCHER_SENT ||
+  status === SHOPBOARD_REQUEST_STATUS.PAYMENT_SUCCESSFUL;
+
 const INITIAL_PAGE_SIZE = 10;
 
 function getFileUrlAndName(item, index, fallbackLabel) {
   if (item == null) return { url: '', fileName: fallbackLabel };
-  if (typeof item === 'object' && item.url != null) return { url: item.url, fileName: item.fileName || fallbackLabel };
+  if (typeof item === 'object') {
+    if (typeof item.url === 'string' && item.url.length > 0) {
+      return {
+        url: item.url,
+        fileName: item.fileName || item.file_name || fallbackLabel,
+      };
+    }
+    // Raw DB record leaked without url — do not surface binary content in the UI
+    if (item.content != null) {
+      console.warn('File item missing url field; expected normalized API response', item);
+      return { url: '', fileName: item.file_name || item.fileName || fallbackLabel };
+    }
+  }
   const str = typeof item === 'string' ? item : '';
   return { url: str, fileName: str.startsWith('data:') ? fallbackLabel : str.split('/').pop() || fallbackLabel };
 }
+
+function resolveAttachmentUrl(url) {
+  if (!url || typeof url !== 'string') return '';
+  if (url.startsWith('data:') || url.startsWith('http')) return url;
+  return url.startsWith('/') ? `${BASE_URL}${url}` : `${BASE_URL}/${url}`;
+}
+
+function normalizeDbFileList(items, labelPrefix) {
+  if (!Array.isArray(items)) return [];
+  return items
+    .map((item, index) => {
+      const normalized = getFileUrlAndName(item, index, `${labelPrefix} ${index + 1}`);
+      return normalized.url ? normalized : null;
+    })
+    .filter(Boolean);
+}
+
+function normalizeSitePhotosPerItem(map) {
+  if (!map || typeof map !== 'object') return {};
+  const result = {};
+  Object.entries(map).forEach(([itemId, files]) => {
+    const normalized = normalizeDbFileList(files, 'Site Photo');
+    if (normalized.length > 0) result[itemId] = normalized;
+  });
+  return result;
+}
+
+function loadInvoiceExistingFilesFromRequest(full) {
+  return {
+    invoiceFiles: normalizeDbFileList(full?.invoice_files_data, 'Invoice'),
+    dealerAckFiles: normalizeDbFileList(full?.dealer_acknowledgment_files_data, 'Acknowledgment'),
+    sitePhotosPerItem: normalizeSitePhotosPerItem(full?.invoice_site_photos_by_item_data),
+  };
+}
+
+function getExistingSitePhotosForItem(map, itemId) {
+  if (!map) return [];
+  return map[itemId] || map[String(itemId)] || [];
+}
+
+const isEnableQuantityFlag = (value) => value === true || value === 1 || value === '1' || value === 'true';
+
+const getQtyMultiplier = (item, requestType) => {
+  if (!isEnableQuantityFlag(requestType?.enable_quantity)) return 1;
+  const q = parseInt(item?.quantity, 10);
+  return Number.isFinite(q) && q > 0 ? q : 1;
+};
+
+const calcFixedOrManualTotal = (item, requestType) => {
+  const widthFt = parseFloat(item?.width) || 0;
+  const heightFt = parseFloat(item?.height) || 0;
+  const areaSqft = widthFt * heightFt;
+  const pricePerSqft = parseFloat(item?.price_per_sqft) || 0;
+  const total = areaSqft * pricePerSqft * getQtyMultiplier(item, requestType);
+  return isNaN(total) ? '' : Number(total.toFixed(2));
+};
 
 // Open file in new tab; for data URLs use blob URL so image/PDF loads reliably
 async function openFileInNewTab(url) {
@@ -338,9 +415,12 @@ export default function VendorRequests() {
   // Comment state for rejection
   const [rejectionComment, setRejectionComment] = React.useState('');
   
-  // Comments state for viewing area head comments
+  // Comments state for RFQ thread (area head + vendor)
   const [requestComments, setRequestComments] = React.useState([]);
   const [loadingComments, setLoadingComments] = React.useState(false);
+  const [rfqNewComment, setRfqNewComment] = React.useState('');
+  const [canAddRfqComment, setCanAddRfqComment] = React.useState(false);
+  const [rfqCommentLoading, setRfqCommentLoading] = React.useState(false);
   
   // History state for viewing request history
   const [historyDialogOpen, setHistoryDialogOpen] = React.useState(false);
@@ -523,16 +603,12 @@ export default function VendorRequests() {
         if (isManual) {
           // For manual type: set price_per_sqft from API if not already set, calculate price
           const pricePerSqft = item.price_per_sqft || selectedRequestType?.price || '';
-          const widthFt = parseFloat(item.width) || 0;
-          const heightFt = parseFloat(item.height) || 0;
-          const areaSqft = widthFt * heightFt;
-          const pricePerSqftNum = parseFloat(pricePerSqft) || 0;
-          const total = areaSqft * pricePerSqftNum;
+          const total = calcFixedOrManualTotal({ ...item, price_per_sqft: pricePerSqft }, selectedRequestType);
           
           return {
             ...item,
             price_per_sqft: pricePerSqft,
-            price: isNaN(total) ? (item.price || '') : Number(total.toFixed(2))
+            price: total === '' ? (item.price || '') : total
           };
         } else if (isFees) {
           // For fees type: set width/height to 0, price_per_sqft from API, keep price (editable)
@@ -791,20 +867,12 @@ export default function VendorRequests() {
     setLoadingRequestDetails(true);
     try {
       const full = await fetchFullRequest(requestData.id, 'invoice');
+      const { invoiceFiles, dealerAckFiles, sitePhotosPerItem } = loadInvoiceExistingFilesFromRequest(full);
       setSelectedInvoiceRequest(full);
       setInvoiceNumber(full.invoice_number || '');
-      let invoiceData = {};
-      if (full.invoice) {
-        try {
-          invoiceData = typeof full.invoice === 'string' ? JSON.parse(full.invoice) : full.invoice;
-        } catch (error) {
-          console.error('Error parsing invoice data:', error);
-          invoiceData = {};
-        }
-      }
-      setExistingInvoiceFiles(full.invoice_files_data?.length ? full.invoice_files_data : (invoiceData.invoice_files || []));
-      setExistingDealerAcknowledgmentFiles(full.dealer_acknowledgment_files_data?.length ? full.dealer_acknowledgment_files_data : (invoiceData.dealer_acknowledgment_files || []));
-      setExistingSitePhotosPerItem(full.invoice_site_photos_by_item_data && Object.keys(full.invoice_site_photos_by_item_data).length > 0 ? full.invoice_site_photos_by_item_data : (invoiceData.site_photos_by_item || {}));
+      setExistingInvoiceFiles(invoiceFiles);
+      setExistingDealerAcknowledgmentFiles(dealerAckFiles);
+      setExistingSitePhotosPerItem(sitePhotosPerItem);
       setInvoiceFile(null);
       setDealerAcknowledgmentFile(null);
       setSitePhotosPerItem({});
@@ -827,20 +895,12 @@ export default function VendorRequests() {
     setLoadingRequestDetails(true);
     try {
       const full = await fetchFullRequest(requestData.id, 'invoice');
+      const { invoiceFiles, dealerAckFiles, sitePhotosPerItem } = loadInvoiceExistingFilesFromRequest(full);
       setSelectedInvoiceRequest(full);
       setInvoiceNumber(full.invoice_number || '');
-      let invoiceData = {};
-      if (full.invoice) {
-        try {
-          invoiceData = typeof full.invoice === 'string' ? JSON.parse(full.invoice) : full.invoice;
-        } catch (error) {
-          console.error('Error parsing invoice data:', error);
-          invoiceData = {};
-        }
-      }
-      setExistingInvoiceFiles(full.invoice_files_data?.length ? full.invoice_files_data : (invoiceData.invoice_files || []));
-      setExistingDealerAcknowledgmentFiles(full.dealer_acknowledgment_files_data?.length ? full.dealer_acknowledgment_files_data : (invoiceData.dealer_acknowledgment_files || []));
-      setExistingSitePhotosPerItem(full.invoice_site_photos_by_item_data && Object.keys(full.invoice_site_photos_by_item_data).length > 0 ? full.invoice_site_photos_by_item_data : (invoiceData.site_photos_by_item || {}));
+      setExistingInvoiceFiles(invoiceFiles);
+      setExistingDealerAcknowledgmentFiles(dealerAckFiles);
+      setExistingSitePhotosPerItem(sitePhotosPerItem);
       setInvoiceFile(null);
       setDealerAcknowledgmentFile(null);
       setSitePhotosPerItem({});
@@ -967,13 +1027,14 @@ export default function VendorRequests() {
     }
     
     // Validate status before proceeding
-    // Check both mapped status (approval) and actual database statuses (ceo_approval, manual_approval)
+    // Check mapped status (approval) or raw DB statuses (CEO/manual/director approvals)
     const currentStatus = selectedInvoiceRequest.status;
     const isResubmission = currentStatus === SHOPBOARD_REQUEST_STATUS.INVOICE_REJECTED;
-    // Check for approval status - can be 'approval' (mapped) or 'ceo_approval'/'manual_approval' (actual DB status)
-    const isInitialUpload = currentStatus === VENDOR_APPROVAL_STATUS || 
-                           currentStatus === 'ceo_approval' || 
-                           currentStatus === 'manual_approval';
+    const isInitialUpload = currentStatus === VENDOR_APPROVAL_STATUS ||
+                           currentStatus === 'ceo_approval' ||
+                           currentStatus === 'manual_approval' ||
+                           currentStatus === SHOPBOARD_REQUEST_STATUS.DIRECTOR_APPROVAL ||
+                           currentStatus === SHOPBOARD_REQUEST_STATUS.ADDITIONAL_DIRECTOR_APPROVAL;
     
     // Only allow upload if status is either invoice_rejected (resubmission) or approval (initial upload)
     if (!isResubmission && !isInitialUpload) {
@@ -1145,6 +1206,7 @@ export default function VendorRequests() {
           height: item.height,
           price: item.price,
           price_per_sqft: price_per_sqft,
+          quantity: item.quantity != null && item.quantity !== '' ? String(item.quantity) : '1',
         };
       });
 
@@ -1181,55 +1243,82 @@ export default function VendorRequests() {
     }
   }, [canUpdate, fetchFullRequest]);
 
-  const handleApprove = React.useCallback((requestData) => {
-    if (!canApprove) return;
+  const handleApprove = React.useCallback(
+    async (requestData) => {
+      if (!canApprove) return;
 
-    // Validation checks before opening the approve dialog
-    const validationErrors = [];
-
-    if (!requestData.warranty_status_id) {
-      validationErrors.push('Warranty Status is required');
-    }
-
-    if (!requestData.reason_for_replacement || !String(requestData.reason_for_replacement).trim()) {
-      validationErrors.push('Reason for Replacement is required');
-    }
-
-    if (!requestData.last_installation_date) {
-      validationErrors.push('Last Installation Date is required');
-    }
-
-    if (!requestData.requestItems || requestData.requestItems.length === 0) {
-      validationErrors.push('At least one request item is required');
-    }
-
-    if (validationErrors.length > 0) {
-      toast.error(
-        <div>
-          <Typography variant="subtitle2" sx={{ fontWeight: 'bold' }}>
-            Please fill the following details first:
-          </Typography>
-          <ul style={{ margin: '8px 0', paddingLeft: '20px' }}>
-            {validationErrors.map((error, index) => (
-              <li key={index}>{error}</li>
-            ))}
-          </ul>
-        </div>,
-        {
-          position: "top-right",
+      let full;
+      try {
+        // Vendor list rows omit file attachments; load persisted files from API before validating
+        full = await fetchFullRequest(requestData.id, 'edit');
+      } catch {
+        toast.error('Failed to load request for validation. Please try again.', {
+          position: 'top-right',
           autoClose: 5000,
           hideProgressBar: false,
           closeOnClick: true,
           pauseOnHover: true,
           draggable: true,
-        }
-      );
-      return;
-    }
+        });
+        return;
+      }
 
-    setRequestToAction(requestData);
-    setApproveDialogOpen(true);
-  }, [canApprove]);
+      const validationErrors = [];
+
+      if (!full.warranty_status_id) {
+        validationErrors.push('Warranty Status is required');
+      }
+
+      if (!full.reason_for_replacement || !String(full.reason_for_replacement).trim()) {
+        validationErrors.push('Reason for Replacement is required');
+      }
+
+      if (!full.last_installation_date) {
+        validationErrors.push('Last Installation Date is required');
+      }
+
+      if (!full.requestItems || full.requestItems.length === 0) {
+        validationErrors.push('At least one request item is required');
+      }
+
+      const sitePhotos = full.site_photo_attachement;
+      const oldBoardPhotos = full.old_board_photo_attachment;
+      if (!Array.isArray(sitePhotos) || sitePhotos.length === 0) {
+        validationErrors.push('At least one site photo is required (upload in Add Pricing before submitting quotation)');
+      }
+      if (!Array.isArray(oldBoardPhotos) || oldBoardPhotos.length === 0) {
+        validationErrors.push('At least one old board photo is required (upload in Add Pricing before submitting quotation)');
+      }
+
+      if (validationErrors.length > 0) {
+        toast.error(
+          <div>
+            <Typography variant="subtitle2" sx={{ fontWeight: 'bold' }}>
+              Please complete the following before submitting quotation:
+            </Typography>
+            <ul style={{ margin: '8px 0', paddingLeft: '20px' }}>
+              {validationErrors.map((error, index) => (
+                <li key={index}>{error}</li>
+              ))}
+            </ul>
+          </div>,
+          {
+            position: 'top-right',
+            autoClose: 8000,
+            hideProgressBar: false,
+            closeOnClick: true,
+            pauseOnHover: true,
+            draggable: true,
+          }
+        );
+        return;
+      }
+
+      setRequestToAction(requestData);
+      setApproveDialogOpen(true);
+    },
+    [canApprove, fetchFullRequest]
+  );
 
   const handleReject = React.useCallback((requestData) => {
     if (!canReject) return;
@@ -1241,8 +1330,10 @@ export default function VendorRequests() {
     if (!canRead) return;
     
     setRequestToAction(requestData);
+    setCanAddRfqComment(requestData.status === SHOPBOARD_REQUEST_STATUS.RFQ);
+    setRfqNewComment('');
     setCommentsDialogOpen(true);
-    fetchRequestComments(requestData.id);
+    fetchRfqComments(requestData.id);
   }, [canRead]);
 
   const handleViewHistory = React.useCallback((requestData) => {
@@ -1258,18 +1349,18 @@ export default function VendorRequests() {
     WorkOrderPDFGenerator.generate(requestData);
   }, [canRead]);
 
-  // Fetch comments for a specific request
-  const fetchRequestComments = React.useCallback(async (requestId) => {
+  // Fetch RFQ comments for a specific request
+  const fetchRfqComments = React.useCallback(async (requestId) => {
     setLoadingComments(true);
     try {
-      const response = await get(`/api/shopboard-requests/${requestId}`);
-      if (response.success && response.data && response.data.comments) {
-        setRequestComments(response.data.comments);
+      const response = await get(`/api/comments/rfq/${requestId}`);
+      if (response.success && Array.isArray(response.data)) {
+        setRequestComments(response.data);
       } else {
         setRequestComments([]);
       }
     } catch (error) {
-      console.error('Error fetching comments:', error);
+      console.error('Error fetching RFQ comments:', error);
       toast.error('Failed to load comments', {
         position: "top-right",
         autoClose: 5000,
@@ -1283,6 +1374,33 @@ export default function VendorRequests() {
       setLoadingComments(false);
     }
   }, [get]);
+
+  const handleSendRfqComment = React.useCallback(async () => {
+    if (!requestToAction || !rfqNewComment.trim()) return;
+
+    setRfqCommentLoading(true);
+    try {
+      await post('/api/comments/rfq/add', {
+        shopboard_request_id: requestToAction.id,
+        comment: rfqNewComment.trim(),
+      });
+
+      toast.success('Comment added successfully', {
+        position: 'top-right',
+        autoClose: 3000,
+      });
+
+      await fetchRfqComments(requestToAction.id);
+      setRfqNewComment('');
+    } catch (error) {
+      toast.error(error.message || 'Failed to add comment', {
+        position: 'top-right',
+        autoClose: 5000,
+      });
+    } finally {
+      setRfqCommentLoading(false);
+    }
+  }, [requestToAction, rfqNewComment, post, fetchRfqComments]);
 
   // Fetch history for a specific request (vendor-specific API - already filtered for item_changes)
   const fetchRequestHistory = React.useCallback(async (requestId) => {
@@ -1348,27 +1466,36 @@ export default function VendorRequests() {
     }
   }, [get]);
 
-  // Confirm approve function
+  // Confirm approve / resubmit quotation → quotation sent (same old flow)
   const confirmApprove = async () => {
     if (!requestToAction) return;
     
     setIsLoading(true);
     setApproveDialogOpen(false);
+
+    const isResubmit =
+      requestToAction.status === SHOPBOARD_REQUEST_STATUS.VENDOR_REJECTED ||
+      requestToAction.status === 'vendor_rejected';
     
     try {
-      const response = await patch(`/api/shopboard-requests/${requestToAction.id}`, {
+      await patch(`/api/shopboard-requests/${requestToAction.id}`, {
         status: SHOPBOARD_REQUEST_STATUS.QUOTATION_SENT,
         updated_by: user.id
       });
 
-      toast.success(`Request #${requestToAction.id} quotation sent successfully!`, {
-        position: "top-right",
-        autoClose: 3000,
-        hideProgressBar: false,
-        closeOnClick: true,
-        pauseOnHover: true,
-        draggable: true,
-      });
+      toast.success(
+        isResubmit
+          ? `Request #${requestToAction.id} resubmitted successfully!`
+          : `Request #${requestToAction.id} quotation sent successfully!`,
+        {
+          position: "top-right",
+          autoClose: 3000,
+          hideProgressBar: false,
+          closeOnClick: true,
+          pauseOnHover: true,
+          draggable: true,
+        }
+      );
       
       loadRequests();
     } catch (approveError) {
@@ -1450,6 +1577,8 @@ export default function VendorRequests() {
     setCommentsDialogOpen(false);
     setRequestToAction(null);
     setRequestComments([]);
+    setRfqNewComment('');
+    setCanAddRfqComment(false);
   };
 
   const cancelHistory = () => {
@@ -1806,8 +1935,18 @@ export default function VendorRequests() {
         }
       }
 
-      // Send existing files that weren't deleted (compact: fileName + mimeType only to avoid huge payload)
-      const compactExisting = (arr) => arr.map(f => typeof f === 'object' && f && (f.url != null || f.fileName != null) ? { fileName: f.fileName || 'file', mimeType: f.mimeType } : f);
+      // Send existing files that weren't deleted (id + fileName; omit base64 to keep payload small)
+      const compactExisting = (arr) =>
+        (arr || []).map((f) => {
+          if (typeof f === 'object' && f) {
+            return {
+              id: f.id != null ? f.id : undefined,
+              fileName: f.fileName || f.file_name || 'file',
+              mimeType: f.mimeType || f.mime_type,
+            };
+          }
+          return f;
+        });
       formData.append('existing_site_photos', JSON.stringify(compactExisting(existingSitePhotos)));
       formData.append('existing_old_board_photos', JSON.stringify(compactExisting(existingOldBoardPhotos)));
 
@@ -2068,14 +2207,17 @@ export default function VendorRequests() {
         getActions: (params) => {
           const row = params.row;
           const isRfqStatus = row.status === SHOPBOARD_REQUEST_STATUS.RFQ;
+          // Area Head chose "Allow resubmit" — vendor can edit & send quotation again
+          const isVendorRejected =
+            row.status === SHOPBOARD_REQUEST_STATUS.VENDOR_REJECTED ||
+            row.status === 'vendor_rejected';
+          const canVendorEditQuotation = isRfqStatus || isVendorRejected;
           
           const actions = [];
           
           // Show view action if user has read permission
-          // For approval status (which includes both ceo_approval and manual_approval after backend mapping),
-          // show "Work Order" instead of "View Details"
+          // For approval status (CEO/manual/director approvals map to 'approval' for vendors)
           if (canRead) {
-            // Backend maps both ceo_approval and manual_approval to approval
             const isWorkOrder = row.status === VENDOR_APPROVAL_STATUS;
             actions.push(
               <GridActionsCellItem
@@ -2090,26 +2232,26 @@ export default function VendorRequests() {
             );
           }
           
-          // Show edit action for Rfq status
-          if (canUpdate && isRfqStatus) {
+          // Show edit for Rfq and vendor_rejected (allow resubmit)
+          if (canUpdate && canVendorEditQuotation) {
             actions.push(
               <GridActionsCellItem
                 key="edit"
-                icon={<Tooltip title="Edit"><EditIcon /></Tooltip>}
-                label="Add Pricing"
+                icon={<Tooltip title={isVendorRejected ? 'Edit & Resubmit' : 'Edit'}><EditIcon /></Tooltip>}
+                label={isVendorRejected ? 'Edit & Resubmit' : 'Add Pricing'}
                 onClick={() => handleEdit(row)}
                 color="info"
               />
             );
           }
           
-          // Show view comments for Rfq status
-          if (isRfqStatus && canRead) {
+          // Show comments for Rfq / vendor_rejected
+          if (canVendorEditQuotation && canRead) {
             actions.push(
               <GridActionsCellItem
                 key="viewComments"
-                icon={<Tooltip title="View Comments"><CommentIcon /></Tooltip>}
-                label="View Area Head Comments"
+                icon={<Tooltip title={isRfqStatus ? 'Comments' : 'View Comments'}><CommentIcon /></Tooltip>}
+                label={isRfqStatus ? 'Comments' : 'View Comments'}
                 onClick={() => handleViewComments(row)}
                 color="info"
               />
@@ -2129,8 +2271,8 @@ export default function VendorRequests() {
             );
           }
           
-          // Show approve/reject only for Rfq status
-          if (isRfqStatus) {
+          // Submit quotation for Rfq and after vendor_rejected resubmit
+          if (canVendorEditQuotation) {
             if (canApprove) {
               actions.push(
                 <GridActionsCellItem
@@ -2144,8 +2286,7 @@ export default function VendorRequests() {
             }
           }
           
-          // Show share invoice button for approval status
-          // Note: Backend maps both ceo_approval and manual_approval to approval
+          // Share invoice / work order when status is mapped 'approval' (approved for work)
           if (row.status === VENDOR_APPROVAL_STATUS && canRead) {
             actions.push(
               <GridActionsCellItem
@@ -2190,8 +2331,13 @@ export default function VendorRequests() {
             );
           }
           
-          // Show view rejection comments for rejected status
-          if (row.status === SHOPBOARD_REQUEST_STATUS.REJECTED && canRead) {
+          // Show view rejection comments for rejected / vendor_rejected (allow resubmit)
+          if (
+            (row.status === SHOPBOARD_REQUEST_STATUS.REJECTED ||
+              row.status === SHOPBOARD_REQUEST_STATUS.VENDOR_REJECTED ||
+              row.status === 'vendor_rejected') &&
+            canRead
+          ) {
             actions.push(
               <GridActionsCellItem
                 key="viewRequestRejectionComments"
@@ -2203,8 +2349,8 @@ export default function VendorRequests() {
             );
           }
 
-          // Show invoice viewer if invoice files exist (invoice_sent, Submitted for Payment, or payment successful)
-          if (canRead && (row.status === SHOPBOARD_REQUEST_STATUS.INVOICE_SENT || row.status === SHOPBOARD_REQUEST_STATUS.SUBMITTED_FOR_PAYMENT || row.status === SHOPBOARD_REQUEST_STATUS.PAYMENT_SUCCESSFUL) && row.has_invoice_files) {
+          // Show invoice viewer if invoice files exist (invoice_sent, finance_rejected, Submitted for Payment, or payment successful)
+          if (canRead && isVendorInvoiceDocumentsStatus(row.status) && row.has_invoice_files) {
             actions.push(
               <GridActionsCellItem
                 key="viewInvoice"
@@ -2827,9 +2973,12 @@ export default function VendorRequests() {
             fontWeight: 'bold',
           }}
         >
-          {selectedRequest?.status === VENDOR_APPROVAL_STATUS 
-            ? `Work Order #${selectedRequest?.id}`
-            : `Request Details #${selectedRequest?.id}`}
+          <Box sx={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap' }}>
+            {selectedRequest?.status === VENDOR_APPROVAL_STATUS 
+              ? `Work Order #${selectedRequest?.id}`
+              : `Request Details #${selectedRequest?.id}`}
+            <ManualSurveyHighlight request={selectedRequest} compact />
+          </Box>
         </DialogTitle>
         <DialogContent>
           {selectedRequest && (() => {
@@ -2841,6 +2990,7 @@ export default function VendorRequests() {
             
             return (
               <Box sx={{ display: 'flex', flexDirection: 'column', gap: 3, pt: 1 }}>
+                <ManualSurveyHighlight request={selectedRequest} />
                 {/* Parent Dealer Information - Only show if parent exists */}
                 {hasParent && parent && (
                   <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
@@ -3014,11 +3164,17 @@ export default function VendorRequests() {
             fontWeight: 'bold',
           }}
         >
-          Submit Quotation
+          {(requestToAction?.status === SHOPBOARD_REQUEST_STATUS.VENDOR_REJECTED ||
+            requestToAction?.status === 'vendor_rejected')
+            ? 'Resubmit Quotation'
+            : 'Submit Quotation'}
         </DialogTitle>
         <DialogContent>
           <Typography sx={{ color: '#333', mb: 2 }}>
-            Are you sure you want to submit quotation for request <strong>#{requestToAction?.id}</strong>?
+            {(requestToAction?.status === SHOPBOARD_REQUEST_STATUS.VENDOR_REJECTED ||
+              requestToAction?.status === 'vendor_rejected')
+              ? <>Resubmit quotation for request <strong>#{requestToAction?.id}</strong>?</>
+              : <>Are you sure you want to submit quotation for request <strong>#{requestToAction?.id}</strong>?</>}
           </Typography>
           <Typography variant="body2" sx={{ color: '#666' }}>
             This action will mark the request as quotation sent.
@@ -3215,22 +3371,16 @@ export default function VendorRequests() {
                         const isFees = selectedRequestType?.request_type === 'fees';
                         
                         if (isManual) {
-                          // For manual type: set price_per_sqft from API, keep existing width/height, calculate price
                           const pricePerSqft = selectedRequestType?.price || '';
-                          const widthFt = parseFloat(newItems[index].width) || 0;
-                          const heightFt = parseFloat(newItems[index].height) || 0;
-                          const areaSqft = widthFt * heightFt;
-                          const pricePerSqftNum = parseFloat(pricePerSqft) || 0;
-                          const total = areaSqft * pricePerSqftNum;
-                          
-                          newItems[index] = { 
-                            ...newItems[index], 
+                          const nextItem = {
+                            ...newItems[index],
                             request_type_id: newValue?.id || '',
                             price_per_sqft: pricePerSqft,
-                            price: isNaN(total) ? '' : Number(total.toFixed(2))
+                            quantity: isEnableQuantityFlag(selectedRequestType?.enable_quantity) ? (newItems[index].quantity || '1') : newItems[index].quantity,
                           };
+                          nextItem.price = calcFixedOrManualTotal(nextItem, selectedRequestType);
+                          newItems[index] = nextItem;
                         } else if (isFees) {
-                          // For fees type: set width/height to 0, price_per_sqft from API, keep existing price (editable)
                           const pricePerSqft = selectedRequestType?.price || '';
                           newItems[index] = { 
                             ...newItems[index], 
@@ -3238,25 +3388,19 @@ export default function VendorRequests() {
                             width: '0',
                             height: '0',
                             price_per_sqft: pricePerSqft,
-                            price: newItems[index].price || '' // Keep existing price, allow editing
+                            price: newItems[index].price || '',
+                            quantity: isEnableQuantityFlag(selectedRequestType?.enable_quantity) ? (newItems[index].quantity || '1') : newItems[index].quantity,
                           };
                         } else {
-                          // For fixed type: use existing behavior
                           const pricePerSqft = selectedRequestType?.price || '';
-                          newItems[index] = { 
-                            ...newItems[index], 
+                          const nextItem = {
+                            ...newItems[index],
                             request_type_id: newValue?.id || '',
                             price_per_sqft: pricePerSqft,
-                            // Recalculate price if width and height are already set
-                            price: (() => {
-                              const widthFt = parseFloat(newItems[index].width) || 0;
-                              const heightFt = parseFloat(newItems[index].height) || 0;
-                              const areaSqft = widthFt * heightFt;
-                              const pricePerSqftNum = parseFloat(pricePerSqft) || 0;
-                              const total = areaSqft * pricePerSqftNum;
-                              return isNaN(total) ? '' : Number(total.toFixed(2));
-                            })()
+                            quantity: isEnableQuantityFlag(selectedRequestType?.enable_quantity) ? (newItems[index].quantity || '1') : newItems[index].quantity,
                           };
+                          nextItem.price = calcFixedOrManualTotal(nextItem, selectedRequestType);
+                          newItems[index] = nextItem;
                         }
                         handleEditFormChange('request_items', newItems);
                       }}
@@ -3291,12 +3435,7 @@ export default function VendorRequests() {
                         if (isFees) return;
                         
                         newItems[index] = { ...newItems[index], width: e.target.value };
-                        const widthFt = parseFloat(newItems[index].width) || 0;
-                        const heightFt = parseFloat(newItems[index].height) || 0;
-                        const areaSqft = widthFt * heightFt;
-                        const pricePerSqft = parseFloat(newItems[index].price_per_sqft) || 0;
-                        const total = areaSqft * pricePerSqft;
-                        newItems[index].price = isNaN(total) ? '' : Number(total.toFixed(2));
+                        newItems[index].price = calcFixedOrManualTotal(newItems[index], selectedRequestType);
                         handleEditFormChange('request_items', newItems);
                       }}
                       variant="outlined"
@@ -3325,12 +3464,7 @@ export default function VendorRequests() {
                         if (isFees) return;
                         
                         newItems[index] = { ...newItems[index], height: e.target.value };
-                        const widthFt = parseFloat(newItems[index].width) || 0;
-                        const heightFt = parseFloat(newItems[index].height) || 0;
-                        const areaSqft = widthFt * heightFt;
-                        const pricePerSqft = parseFloat(newItems[index].price_per_sqft) || 0;
-                        const total = areaSqft * pricePerSqft;
-                        newItems[index].price = isNaN(total) ? '' : Number(total.toFixed(2));
+                        newItems[index].price = calcFixedOrManualTotal(newItems[index], selectedRequestType);
                         handleEditFormChange('request_items', newItems);
                       }}
                       variant="outlined"
@@ -3368,12 +3502,7 @@ export default function VendorRequests() {
                         // Only allow editing for manual types (not fees or fixed)
                         if (isManual && !isFees) {
                           newItems[index] = { ...newItems[index], price_per_sqft: e.target.value };
-                          const widthFt = parseFloat(newItems[index].width) || 0;
-                          const heightFt = parseFloat(newItems[index].height) || 0;
-                          const areaSqft = widthFt * heightFt;
-                          const pricePerSqft = parseFloat(e.target.value) || 0;
-                          const total = areaSqft * pricePerSqft;
-                          newItems[index].price = isNaN(total) ? '' : Number(total.toFixed(2));
+                          newItems[index].price = calcFixedOrManualTotal(newItems[index], selectedRequestType);
                           handleEditFormChange('request_items', newItems);
                         }
                       }}
@@ -3392,6 +3521,35 @@ export default function VendorRequests() {
                       })()}
                       inputProps={{ step: '0.01', min: '0' }}
                     />
+
+                    {isEnableQuantityFlag(requestTypes.find(rt => rt.id === item.request_type_id)?.enable_quantity) && (
+                      <TextField
+                        label="Quantity"
+                        type="number"
+                        value={item.quantity !== undefined && item.quantity !== null && item.quantity !== '' ? String(item.quantity) : '1'}
+                        onChange={(e) => {
+                          const newItems = [...editFormData.request_items];
+                          const selectedRequestType = requestTypes.find(rt => rt.id === newItems[index].request_type_id);
+                          const isFees = selectedRequestType?.request_type === 'fees';
+                          const oldQty = getQtyMultiplier(newItems[index], selectedRequestType);
+                          newItems[index] = { ...newItems[index], quantity: e.target.value };
+                          if (isFees) {
+                            const newQty = getQtyMultiplier(newItems[index], selectedRequestType);
+                            const currentPrice = parseFloat(newItems[index].price) || 0;
+                            const unit = oldQty > 0 ? currentPrice / oldQty : currentPrice;
+                            newItems[index].price = Number((unit * newQty).toFixed(2));
+                          } else {
+                            newItems[index].price = calcFixedOrManualTotal(newItems[index], selectedRequestType);
+                          }
+                          handleEditFormChange('request_items', newItems);
+                        }}
+                        variant="outlined"
+                        disabled={isLoading}
+                        sx={{ mr: 1.5, minWidth: 120 }}
+                        helperText="Optional, default 1"
+                        inputProps={{ step: '1', min: '1' }}
+                      />
+                    )}
                     
                     {/* Total Cost Field - Calculated for manual and fixed, editable for fees */}
                     <TextField
@@ -3406,13 +3564,8 @@ export default function VendorRequests() {
                           return item.price !== undefined && item.price !== null && item.price !== '' ? String(item.price) : '';
                         }
                         
-                        // For manual and fixed: calculate from area × price per sqft
-                        const widthFt = parseFloat(item.width) || 0;
-                        const heightFt = parseFloat(item.height) || 0;
-                        const areaSqft = widthFt * heightFt;
-                        const pricePerSqft = parseFloat(item.price_per_sqft) || 0;
-                        const total = areaSqft * pricePerSqft;
-                        return isNaN(total) ? '0.00' : total.toFixed(2);
+                        const total = calcFixedOrManualTotal(item, selectedRequestType);
+                        return total === '' ? '0.00' : Number(total).toFixed(2);
                       })()}
                       onChange={(e) => {
                         const newItems = [...editFormData.request_items];
@@ -3435,7 +3588,9 @@ export default function VendorRequests() {
                       helperText={(() => {
                         const selectedRequestType = requestTypes.find(rt => rt.id === item.request_type_id);
                         if (selectedRequestType?.request_type === 'fees') return 'Editable for fees type';
-                        return 'Area × price per ft²';
+                        return isEnableQuantityFlag(selectedRequestType?.enable_quantity)
+                          ? 'Area × price per ft² × quantity'
+                          : 'Area × price per ft²';
                       })()}
                       inputProps={{ step: '0.01', min: '0' }}
                     />
@@ -3467,7 +3622,8 @@ export default function VendorRequests() {
                       width: '', 
                       height: '', 
                       price: '', 
-                      price_per_sqft: '' 
+                      price_per_sqft: '',
+                      quantity: '1',
                     }];
                     handleEditFormChange('request_items', newItems);
                   }}
@@ -3501,13 +3657,8 @@ export default function VendorRequests() {
                             return sum + (isNaN(price) ? 0 : price);
                           }
                           
-                          // For manual and fixed: calculate area × price_per_sqft
-                          const widthFt = parseFloat(it.width) || 0;
-                          const heightFt = parseFloat(it.height) || 0;
-                          const areaSqft = widthFt * heightFt;
-                          const pricePerSqft = parseFloat(it.price_per_sqft) || 0;
-                          const itemTotal = areaSqft * pricePerSqft;
-                          return sum + (isNaN(itemTotal) ? 0 : itemTotal);
+                          const itemTotal = calcFixedOrManualTotal(it, selectedRequestType);
+                          return sum + (itemTotal === '' ? 0 : itemTotal);
                         }, 0);
                         return total.toFixed(2);
                       })()}
@@ -3624,8 +3775,7 @@ export default function VendorRequests() {
                           variant="outlined"
                           onClick={() => openFileInNewTab(fileUrl)}
                           onDelete={() => {
-                            const newFiles = existingSitePhotos.filter((_, i) => i !== index);
-                            setExistingSitePhotos(newFiles);
+                            setExistingSitePhotos((prev) => prev.filter((_, i) => i !== index));
                           }}
                           sx={{ 
                             mr: 1, 
@@ -3718,8 +3868,7 @@ export default function VendorRequests() {
                           variant="outlined"
                           onClick={() => openFileInNewTab(fileUrl)}
                           onDelete={() => {
-                            const newFiles = existingOldBoardPhotos.filter((_, i) => i !== index);
-                            setExistingOldBoardPhotos(newFiles);
+                            setExistingOldBoardPhotos((prev) => prev.filter((_, i) => i !== index));
                           }}
                           sx={{ 
                             mr: 1, 
@@ -3790,89 +3939,24 @@ export default function VendorRequests() {
         </DialogActions>
       </Dialog>
 
-      {/* View Comments Dialog */}
-      <Dialog
-        open={commentsDialogOpen}
-        onClose={cancelComments}
-        aria-labelledby="comments-dialog-title"
-        PaperProps={{
-          sx: {
-            backgroundColor: '#ffffff',
-            minWidth: '500px',
-            maxWidth: '700px',
-            maxHeight: '80vh',
-            overflow: 'auto',
-          }
-        }}
-      >
-        <DialogTitle 
-          id="comments-dialog-title"
-          sx={{ 
-            color: 'info.main',
-            fontWeight: 'bold',
-          }}
-        >
-          Area Head Comments - Request #{requestToAction?.id}
-        </DialogTitle>
-        <DialogContent>
-          {loadingComments ? (
-            <Box sx={{ display: 'flex', justifyContent: 'center', p: 4 }}>
-              <Typography>Loading comments...</Typography>
-            </Box>
-          ) : requestComments.length === 0 ? (
-            <Box sx={{ textAlign: 'center', p: 4 }}>
-              <Typography variant="body1" sx={{ color: '#666' }}>
-                No comments found for this request.
-              </Typography>
-            </Box>
-          ) : (
-            <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-              {requestComments.map((comment, index) => (
-                <Box 
-                  key={index} 
-                  sx={{ 
-                    p: 2, 
-                    border: '1px solid #e0e0e0', 
-                    borderRadius: 1, 
-                    backgroundColor: '#f9f9f9' 
-                  }}
-                >
-                  <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 1 }}>
-                    <Typography variant="subtitle2" sx={{ fontWeight: 'bold' }}>
-                      {comment.user ? comment.user.username : 'Unknown User'}
-                    </Typography>
-                    <Typography variant="caption" sx={{ color: '#666' }}>
-                      {comment.comment_type || 'General'}
-                    </Typography>
-                  </Box>
-                  <Typography variant="body2" sx={{ color: '#333', mb: 1 }}>
-                    {comment.comment}
-                  </Typography>
-                  <Typography variant="caption" sx={{ color: '#666' }}>
-                    {comment.created_at ? new Date(comment.created_at).toLocaleString() : 'Unknown Date'}
-                  </Typography>
-                </Box>
-              ))}
-            </Box>
-          )}
-        </DialogContent>
-        <DialogActions sx={{ p: 2, gap: 1 }}>
-          <Button 
-            onClick={cancelComments}
-            variant="outlined"
-            sx={{ 
-              color: '#666',
-              borderColor: '#ddd',
-              '&:hover': {
-                borderColor: '#999',
-                backgroundColor: '#f5f5f5',
-              }
-            }}
-          >
-            Close
-          </Button>
-        </DialogActions>
-      </Dialog>
+      {/* RFQ Comments Dialog */}
+      <CommentsDialog
+        addCommentDialogOpen={false}
+        onCloseAddComment={cancelComments}
+        onConfirmAddComment={() => {}}
+        newComment={rfqNewComment}
+        onCommentChange={setRfqNewComment}
+        isLoading={rfqCommentLoading}
+        requestId={requestToAction?.id}
+        messagesDialogOpen={commentsDialogOpen}
+        onCloseMessages={cancelComments}
+        messages={requestComments}
+        loadingMessages={loadingComments}
+        canAddComment={canAddRfqComment}
+        currentUser={user}
+        onSendMessage={handleSendRfqComment}
+        onClearMessage={() => setRfqNewComment('')}
+      />
 
       {/* View History Dialog */}
       <Dialog
@@ -3978,6 +4062,11 @@ export default function VendorRequests() {
                                 Price per sqft: Rs {parseFloat(item.price_per_sqft).toFixed(2)}
                               </Typography>
                             )}
+                            {item.quantity !== null && item.quantity !== undefined && parseInt(item.quantity, 10) > 0 && (
+                              <Typography variant="body2" sx={{ color: '#333', mb: 0.5 }}>
+                                Quantity: {item.quantity}
+                              </Typography>
+                            )}
                             {/* Always show total price if available */}
                             {item.price && (
                               <Typography variant="body2" sx={{ color: '#333', mb: 0.5 }}>
@@ -4038,9 +4127,12 @@ export default function VendorRequests() {
             mb: 1,
           }}
         >
-          {selectedDetailedRequest?.status === VENDOR_APPROVAL_STATUS 
-            ? `Work Order - #${selectedDetailedRequest?.id}`
-            : `Request Details - #${selectedDetailedRequest?.id}`}
+          <Box sx={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap' }}>
+            {selectedDetailedRequest?.status === VENDOR_APPROVAL_STATUS 
+              ? `Work Order - #${selectedDetailedRequest?.id}`
+              : `Request Details - #${selectedDetailedRequest?.id}`}
+            <ManualSurveyHighlight request={selectedDetailedRequest} compact />
+          </Box>
         </DialogTitle>
         <DialogContent>
           {selectedDetailedRequest && (() => {
@@ -4052,6 +4144,7 @@ export default function VendorRequests() {
             
             return (
               <Box sx={{ display: 'flex', flexDirection: 'column', gap: 3, pt: 2 }}>
+                <ManualSurveyHighlight request={selectedDetailedRequest} />
                 {/* Parent Dealer Information - Only show if parent exists */}
                 {hasParent && parent && (
                   <Paper variant="outlined" sx={{ p: 3, borderRadius: 2, backgroundColor: '#e3f2fd', border: '2px solid #bbdefb' }}>
@@ -4145,7 +4238,7 @@ export default function VendorRequests() {
                   <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                     {selectedDetailedRequest.requestItems.map((item, index) => (
                       <Paper key={index} variant="outlined" sx={{ p: 2, borderRadius: 2, backgroundColor: '#ffffff' }}>
-                        <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr 1fr', gap: 2, alignItems: 'center' }}>
+                        <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr 1fr 1fr', gap: 2, alignItems: 'center' }}>
                           <Box>
                             <Typography variant="subtitle2" sx={{ fontWeight: 'bold', color: '#666', mb: 0.5 }}>
                               Request Type
@@ -4187,6 +4280,14 @@ export default function VendorRequests() {
                           </Box>
                           <Box>
                             <Typography variant="subtitle2" sx={{ fontWeight: 'bold', color: '#666', mb: 0.5 }}>
+                              Quantity
+                            </Typography>
+                            <Typography variant="body2">
+                              {item.quantity != null && item.quantity !== '' ? item.quantity : '1'}
+                            </Typography>
+                          </Box>
+                          <Box>
+                            <Typography variant="subtitle2" sx={{ fontWeight: 'bold', color: '#666', mb: 0.5 }}>
                               Total Cost
                             </Typography>
                             <Typography variant="body2" sx={{ fontWeight: 'bold', color: 'primary.main' }}>
@@ -4220,6 +4321,59 @@ export default function VendorRequests() {
                   </Typography>
                 )}
               </Paper>
+
+              {/* Survey Details — shown only when survey data is available */}
+              {(
+                (selectedDetailedRequest.surveyRequestItems &&
+                  selectedDetailedRequest.surveyRequestItems.length > 0) ||
+                (selectedDetailedRequest.surveyComments &&
+                  selectedDetailedRequest.surveyComments.length > 0)
+              ) && (
+                <Paper variant="outlined" sx={{ p: 3, borderRadius: 2, backgroundColor: '#f8f9fa' }}>
+                  <Typography variant="h6" sx={{ fontWeight: 'bold', mb: 2, color: 'primary.main' }}>
+                    📝 Survey Details
+                  </Typography>
+
+                  {selectedDetailedRequest.surveyRequestItems?.length > 0 && (
+                    <Box sx={{ mb: selectedDetailedRequest.surveyComments?.length > 0 ? 3 : 0 }}>
+                      <Typography variant="subtitle1" sx={{ fontWeight: 'bold', mb: 1 }}>
+                        Suggested Request Items
+                      </Typography>
+                      <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
+                        {selectedDetailedRequest.surveyRequestItems.map((item) => (
+                          <Chip
+                            key={item.id}
+                            label={item.requestType?.name || `Request Type #${item.request_item_id}`}
+                            color="primary"
+                            variant="outlined"
+                          />
+                        ))}
+                      </Box>
+                    </Box>
+                  )}
+
+                  {selectedDetailedRequest.surveyComments?.length > 0 && (
+                    <Box>
+                      <Typography variant="subtitle1" sx={{ fontWeight: 'bold', mb: 1 }}>
+                        Survey Comments
+                      </Typography>
+                      <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+                        {selectedDetailedRequest.surveyComments.map((surveyComment) => (
+                          <Paper
+                            key={surveyComment.id}
+                            variant="outlined"
+                            sx={{ p: 2, borderRadius: 1, backgroundColor: '#ffffff' }}
+                          >
+                            <Typography variant="body1" sx={{ whiteSpace: 'pre-wrap' }}>
+                              {surveyComment.comment}
+                            </Typography>
+                          </Paper>
+                        ))}
+                      </Box>
+                    </Box>
+                  )}
+                </Paper>
+              )}
 
               {/* Warranty & Installation Info */}
               <Paper variant="outlined" sx={{ p: 3, borderRadius: 2, backgroundColor: '#f8f9fa' }}>
@@ -4546,29 +4700,30 @@ export default function VendorRequests() {
                 Existing invoice files:
               </Typography>
               <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
-                {existingInvoiceFiles.map((file, index) => (
-                  <Chip
-                    key={`existing-invoice-${index}`}
-                    label={file.split('/').pop()}
-                    size="small"
-                    color="primary"
-                    variant="outlined"
-                    onClick={() => {
-                      const fileUrl = file.startsWith('/uploads/') ? `${BASE_URL}${file}` : `${BASE_URL}/${file}`;
-                      openFileInNewTab(fileUrl);
-                    }}
-                    onDelete={() => {
-                      const newFiles = existingInvoiceFiles.filter((_, i) => i !== index);
-                      setExistingInvoiceFiles(newFiles);
-                    }}
-                    sx={{ 
-                      cursor: 'pointer',
-                      '&:hover': {
-                        backgroundColor: '#e3f2fd',
-                      }
-                    }}
-                  />
-                ))}
+                {existingInvoiceFiles.map((file, index) => {
+                  const { url, fileName } = getFileUrlAndName(file, index, `Invoice ${index + 1}`);
+                  const fileUrl = resolveAttachmentUrl(url);
+                  return (
+                    <Chip
+                      key={`existing-invoice-${index}`}
+                      label={fileName}
+                      size="small"
+                      color="primary"
+                      variant="outlined"
+                      onClick={() => openFileInNewTab(fileUrl)}
+                      onDelete={() => {
+                        const newFiles = existingInvoiceFiles.filter((_, i) => i !== index);
+                        setExistingInvoiceFiles(newFiles);
+                      }}
+                      sx={{ 
+                        cursor: 'pointer',
+                        '&:hover': {
+                          backgroundColor: '#e3f2fd',
+                        }
+                      }}
+                    />
+                  );
+                })}
               </Box>
             </Box>
           )}
@@ -4635,29 +4790,30 @@ export default function VendorRequests() {
                   Existing acknowledgment files:
                 </Typography>
                 <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
-                  {existingDealerAcknowledgmentFiles.map((file, index) => (
-                    <Chip
-                      key={`existing-ack-${index}`}
-                      label={file.split('/').pop()}
-                      size="small"
-                      color="secondary"
-                      variant="outlined"
-                      onClick={() => {
-                        const fileUrl = file.startsWith('/uploads/') ? `${BASE_URL}${file}` : `${BASE_URL}/${file}`;
-                        openFileInNewTab(fileUrl);
-                      }}
-                      onDelete={() => {
-                        const newFiles = existingDealerAcknowledgmentFiles.filter((_, i) => i !== index);
-                        setExistingDealerAcknowledgmentFiles(newFiles);
-                      }}
-                      sx={{ 
-                        cursor: 'pointer',
-                        '&:hover': {
-                          backgroundColor: '#f3e5f5',
-                        }
-                      }}
-                    />
-                  ))}
+                  {existingDealerAcknowledgmentFiles.map((file, index) => {
+                    const { url, fileName } = getFileUrlAndName(file, index, `Acknowledgment ${index + 1}`);
+                    const fileUrl = resolveAttachmentUrl(url);
+                    return (
+                      <Chip
+                        key={`existing-ack-${index}`}
+                        label={fileName}
+                        size="small"
+                        color="secondary"
+                        variant="outlined"
+                        onClick={() => openFileInNewTab(fileUrl)}
+                        onDelete={() => {
+                          const newFiles = existingDealerAcknowledgmentFiles.filter((_, i) => i !== index);
+                          setExistingDealerAcknowledgmentFiles(newFiles);
+                        }}
+                        sx={{ 
+                          cursor: 'pointer',
+                          '&:hover': {
+                            backgroundColor: '#f3e5f5',
+                          }
+                        }}
+                      />
+                    );
+                  })}
                 </Box>
               </Box>
             )}
@@ -4688,7 +4844,7 @@ export default function VendorRequests() {
                 {selectedInvoiceRequest.requestItems.map((item, idx) => {
                   const hasSitePhotos = (
                     (sitePhotosPerItem[item.id] && sitePhotosPerItem[item.id].length > 0) ||
-                    (existingSitePhotosPerItem[item.id] && existingSitePhotosPerItem[item.id].length > 0)
+                    getExistingSitePhotosForItem(existingSitePhotosPerItem, item.id).length > 0
                   );
                   return (
                   <Paper 
@@ -4767,38 +4923,40 @@ export default function VendorRequests() {
                     )}
 
                     {/* Existing Site Photos for this item */}
-                    {(existingSitePhotosPerItem[item.id] || []).length > 0 && (
+                    {getExistingSitePhotosForItem(existingSitePhotosPerItem, item.id).length > 0 && (
                       <Box sx={{ mt: 1, mb: 1 }}>
                         <Typography variant="body2" sx={{ color: '#666', mb: 1, fontWeight: 'bold' }}>
-                          Existing site photos: {(existingSitePhotosPerItem[item.id] || []).length}
+                          Existing site photos: {getExistingSitePhotosForItem(existingSitePhotosPerItem, item.id).length}
                         </Typography>
                         <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
-                          {(existingSitePhotosPerItem[item.id] || []).map((file, index) => (
-                            <Chip
-                              key={`existing-site-photo-${item.id}-${index}`}
-                              label={file.split('/').pop()}
-                              size="small"
-                              color="success"
-                              variant="outlined"
-                              onClick={() => {
-                                const fileUrl = file.startsWith('/uploads/') ? `${BASE_URL}${file}` : `${BASE_URL}/${file}`;
-                                openFileInNewTab(fileUrl);
-                              }}
-                              onDelete={() => {
-                                setExistingSitePhotosPerItem(prev => {
-                                  const itemPhotos = [...(prev[item.id] || [])];
-                                  itemPhotos.splice(index, 1);
-                                  return { ...prev, [item.id]: itemPhotos };
-                                });
-                              }}
-                              sx={{ 
-                                cursor: 'pointer',
-                                '&:hover': {
-                                  backgroundColor: '#e8f5e8',
-                                }
-                              }}
-                            />
-                          ))}
+                          {getExistingSitePhotosForItem(existingSitePhotosPerItem, item.id).map((file, index) => {
+                            const { url, fileName } = getFileUrlAndName(file, index, `Site Photo ${index + 1}`);
+                            const fileUrl = resolveAttachmentUrl(url);
+                            return (
+                              <Chip
+                                key={`existing-site-photo-${item.id}-${index}`}
+                                label={fileName}
+                                size="small"
+                                color="success"
+                                variant="outlined"
+                                onClick={() => openFileInNewTab(fileUrl)}
+                                onDelete={() => {
+                                  setExistingSitePhotosPerItem(prev => {
+                                    const key = String(item.id);
+                                    const itemPhotos = [...getExistingSitePhotosForItem(prev, item.id)];
+                                    itemPhotos.splice(index, 1);
+                                    return { ...prev, [key]: itemPhotos };
+                                  });
+                                }}
+                                sx={{ 
+                                  cursor: 'pointer',
+                                  '&:hover': {
+                                    backgroundColor: '#e8f5e8',
+                                  }
+                                }}
+                              />
+                            );
+                          })}
                         </Box>
                       </Box>
                     )}
@@ -4878,7 +5036,7 @@ export default function VendorRequests() {
                 selectedInvoiceRequest.requestItems.some(item => {
                   const hasSitePhotos = (
                     (sitePhotosPerItem[item.id] && sitePhotosPerItem[item.id].length > 0) ||
-                    (existingSitePhotosPerItem[item.id] && existingSitePhotosPerItem[item.id].length > 0)
+                    getExistingSitePhotosForItem(existingSitePhotosPerItem, item.id).length > 0
                   );
                   return !hasSitePhotos;
                 }))
